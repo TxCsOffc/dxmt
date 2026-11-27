@@ -71,6 +71,10 @@ airconv_shaders = [
   'shaders/air_msad.metal',
   'shaders/air_samplepos.metal',
   'shaders/air_tessellation.metal',
+  'shaders/air_conservative.metal',
+  'shaders/air_rayquery.metal',
+  'shaders/air_rt_runtime.metal',
+  'shaders/air_sparse_texel.metal',
 ]
 
 airconv_shaders_ir = metalir_generator.process(

@@ -276,18 +276,37 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  WaitForVBlank() final { return S_OK; }
+  WaitForVBlank() final {
+    /* block until the display's next vertical blank (CVDisplayLink timing) */
+    WMTDisplayVBlankInfo info{};
+    if (!WMTDisplayVBlank(DisplayId(), true, &info)) {
+      /* no display link: sleep one refresh at the current mode's rate */
+      UINT hz = 60;
+      wsi::WsiMode wsi_mode;
+      if (wsi::getCurrentDisplayMode(monitor_, &wsi_mode) && wsi_mode.refreshRate.numerator &&
+          wsi_mode.refreshRate.denominator)
+        hz = std::max(1u, wsi_mode.refreshRate.numerator / wsi_mode.refreshRate.denominator);
+      Sleep(std::max(1u, 1000u / hz));
+    }
+    return S_OK;
+  }
+
+  uint32_t
+  DisplayId() {
+    if (!display_id_)
+      display_id_ = monitor_ == wsi::getDefaultMonitor() ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId();
+    return display_id_;
+  }
+  uint32_t display_id_ = 0;
 
   HRESULT
   STDMETHODCALLTYPE
   TakeOwnership(IUnknown *device, BOOL exclusive) final {
-    WARN("TakeOwnership: Stub");
-    return S_OK;
+    /* the compositor owns the display on macOS; ownership is granted and has nothing else to change */
+    return device ? S_OK : DXGI_ERROR_INVALID_CALL;
   }
 
-  void STDMETHODCALLTYPE ReleaseOwnership() final {
-    WARN("ReleaseOwnership: Stub");
-  }
+  void STDMETHODCALLTYPE ReleaseOwnership() final {}
 
   HRESULT
   STDMETHODCALLTYPE
@@ -340,22 +359,33 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetDisplaySurface(IDXGISurface *surface) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    /* only valid in exclusive fullscreen; DXMT always presents through a composited CAMetalLayer, so DXGI answers
+     * the way it does for a windowed swap chain */
+    return DXGI_ERROR_INVALID_CALL;
   }
 
   HRESULT
   STDMETHODCALLTYPE
   GetDisplaySurfaceData(IDXGISurface *surface) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    /* exclusive-fullscreen only, see SetDisplaySurface */
+    return surface ? DXGI_ERROR_INVALID_CALL : E_INVALIDARG;
   }
 
   HRESULT
   STDMETHODCALLTYPE
   GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!stats)
+      return DXGI_ERROR_INVALID_CALL;
+    WMTDisplayVBlankInfo info{};
+    if (!WMTDisplayVBlank(DisplayId(), false, &info))
+      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+    *stats = {};
+    stats->PresentCount = 0;
+    stats->PresentRefreshCount = (UINT)info.refresh_count;
+    stats->SyncRefreshCount = (UINT)info.refresh_count;
+    stats->SyncQPCTime.QuadPart = (LONGLONG)info.last_vblank_qpc;
+    stats->SyncGPUTime.QuadPart = 0;
+    return S_OK;
   }
 
   HRESULT
@@ -530,8 +560,7 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetDisplaySurfaceData1(IDXGIResource *destination) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    return destination ? DXGI_ERROR_INVALID_CALL : E_INVALIDARG;
   }
 
   HRESULT

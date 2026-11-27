@@ -19,9 +19,15 @@
 #include "Metal.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
+#include "../d3d10/d3d10_blob.hpp"
+#include <cstring>
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
 #include "log/log.hpp"
+#include "util_env.hpp"
+#include "util_string.hpp"
+#include <atomic>
+#include <cstdio>
 
 namespace dxmt {
 
@@ -36,6 +42,13 @@ public:
 
   HRESULT
   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
+    if (pDesc && pDesc->CS.pShaderBytecode) {
+      uint64_t h = 0xcbf29ce484222325ull;
+      auto *b = static_cast<const uint8_t *>(pDesc->CS.pShaderBytecode);
+      for (SIZE_T i = 0; i < pDesc->CS.BytecodeLength; i++)
+        h = (h * 0x100000001b3ull) ^ b[i];
+      debug_hash = h;
+    }
 
     SM50Shader shader_cs;
     SM50Error sm50_err;
@@ -53,7 +66,7 @@ public:
     SM50_SHADER_COMMON_DATA common;
     common.flags = {};
     common.type = SM50_SHADER_COMMON;
-    common.metal_version = SM50_SHADER_METAL_310;
+    common.metal_version = device_->GetShaderMetalVersion();
     common.next = &rootsig;
 
     if (HRESULT hr = InitializeShader(pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
@@ -73,6 +86,15 @@ public:
     SM50GetCompiledBitcode(cs_bitcode, &cs_bitcode_compiled);
 
     auto cs_data = WMT::MakeDispatchData(cs_bitcode_compiled.Data, cs_bitcode_compiled.Size);
+    /* debug: DXMT_AIR_DUMP=C:\dir\ saves every compiled compute metallib */
+    if (static std::string dump_dir = env::getEnvVar("DXMT_AIR_DUMP"); !dump_dir.empty()) {
+      static std::atomic<uint32_t> n{0};
+      auto path = str::format(dump_dir, "cs", n.fetch_add(1), ".metallib");
+      if (FILE *f = fopen(path.c_str(), "wb")) {
+        fwrite(cs_bitcode_compiled.Data, 1, cs_bitcode_compiled.Size, f);
+        fclose(f);
+      }
+    }
 
     auto metal = device_->GetMTLDevice();
 
@@ -94,6 +116,10 @@ public:
         ERR("Failed to create compute PSO: ", err.description().getUTF8String());
         return E_FAIL;
       }
+      /* debug: DXMT_PSO_OCCUPANCY=1 logs how many threads per threadgroup the compiled kernel allows (register use) */
+      static bool occupancy_log = env::getEnvVar("DXMT_PSO_OCCUPANCY") == "1";
+      if (occupancy_log)
+        WARN("CreateComputePipelineState: max threads per group ", pso.maxTotalThreadsPerThreadgroup());
     }
 
     return S_OK;
@@ -120,11 +146,28 @@ public:
     return E_NOINTERFACE;
   }
 
+  /* A cached PSO blob identifies this pipeline (DXMT magic + this object's creation number). Metal keeps the
+   * compiled pipeline in its own shader cache, so creating a pipeline with CachedPSO recompiles quickly; the blob
+   * is accepted back as is. */
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    IMPLEMENT_ME
-    return E_NOTIMPL;
+    if (!blob)
+      return E_POINTER;
+    *blob = nullptr;
+    static std::atomic<uint64_t> next_id{1};
+    if (!cached_blob_id_)
+      cached_blob_id_ = next_id.fetch_add(1);
+    ID3D10Blob *b = nullptr;
+    HRESULT hr = CreateBlobFromMalloc(16, &b);
+    if (FAILED(hr))
+      return hr;
+    auto p = static_cast<uint8_t *>(b->GetBufferPointer());
+    memcpy(p, "DXMTPSO1", 8);
+    memcpy(p + 8, &cached_blob_id_, 8);
+    *blob = b;
+    return S_OK;
   }
+  uint64_t cached_blob_id_ = 0;
 };
 
 HRESULT

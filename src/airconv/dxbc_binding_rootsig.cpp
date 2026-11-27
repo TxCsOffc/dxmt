@@ -29,7 +29,7 @@ using namespace llvm::air;
 
 class RootSignatureBindingMap : public BindingMap {
 public:
-  llvm::Value *
+  virtual llvm::Value *
   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto &B = AIR.builder;
     auto Fn = B.GetInsertBlock()->getParent();
@@ -86,7 +86,7 @@ public:
     );
   }
 
-  llvm::Value *
+  virtual llvm::Value *
   GetRootConstantPointer(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto &B = AIR.builder;
     auto Fn = B.GetInsertBlock()->getParent();
@@ -182,34 +182,26 @@ public:
     return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
   }
 
-  std::pair<llvm::Value *, llvm::Value *>
-  GetTextureDescriptor(
+  std::tuple<llvm::Value *, llvm::Value *, llvm::Value *, llvm::Value *>
+  GetTextureDescriptorWithFallback(
       llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, Texture::ResourceKind Kind, RangeId RangeId,
-      uint32_t DescriptorOffset
+      uint32_t DescriptorOffset, bool load_fallback
   ) {
     auto TyTextureHandle = AIR.getTextureHandleType(Kind);
-    auto TyTextureDescriptor = llvm::StructType::get(
-        AIR.getContext(), {TyTextureHandle, llvm::Type::getInt64Ty(AIR.getContext()),
-                           llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
-    );
+    auto TyI64 = llvm::Type::getInt64Ty(AIR.getContext());
+    auto TyTextureDescriptor = llvm::StructType::get(AIR.getContext(), {TyTextureHandle, TyI64, TyI64, TyI64});
     auto &B = AIR.builder;
+    auto Ptr = B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2));
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
-    return {
-        B.CreateLoad(
-            TyTextureHandle, //
-            B.CreateGEP(
-                TyTextureDescriptor, B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2)),
-                {IdxDescriptor, AIR.getInt(0) /* pointer */}
-            )
-        ),
-        B.CreateLoad(
-            llvm::Type::getInt64Ty(AIR.getContext()),
-            B.CreateGEP(
-                TyTextureDescriptor, B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2)),
-                {IdxDescriptor, AIR.getInt(1) /* metadata */}
-            )
-        )
-    };
+    auto *Handle = B.CreateLoad(TyTextureHandle, B.CreateGEP(TyTextureDescriptor, Ptr, {IdxDescriptor, AIR.getInt(0)}));
+    auto *Meta = B.CreateLoad(TyI64, B.CreateGEP(TyTextureDescriptor, Ptr, {IdxDescriptor, AIR.getInt(1)}));
+    llvm::Value *FallbackPtr = nullptr;
+    llvm::Value *FallbackFmt = nullptr;
+    if (load_fallback) {
+      FallbackPtr = B.CreateLoad(TyI64, B.CreateGEP(TyTextureDescriptor, Ptr, {IdxDescriptor, AIR.getInt(2)}));
+      FallbackFmt = B.CreateLoad(TyI64, B.CreateGEP(TyTextureDescriptor, Ptr, {IdxDescriptor, AIR.getInt(3)}));
+    }
+    return {Handle, Meta, FallbackPtr, FallbackFmt};
   }
 
   virtual llvm::Optional<TextureDescirptor>
@@ -231,9 +223,13 @@ public:
     auto SampleType = air::to_air_sample_type(SRV.scaler_type, SRV.compared);
     auto MemoryAccess = SRV.sampled ? Texture::MemoryAccess::access_sample : Texture::MemoryAccess::access_read;
 
-    auto [Handle, Metadata] =
-        GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, SRV.range.lower_bound, DescriptorOffset);
-    return TextureDescirptor{Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType};
+    bool is_texbuf = (ResourceKindLogical == Texture::texture_buffer);
+    auto [Handle, Metadata, FallbackPtr, FallbackFmt] = GetTextureDescriptorWithFallback(
+        Builder, HeapPointer, Index, ResourceKind, SRV.range.lower_bound, DescriptorOffset, is_texbuf
+    );
+    return TextureDescirptor{
+        Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType, FallbackPtr, FallbackFmt
+    };
   }
 
   virtual llvm::Optional<TextureDescirptor>
@@ -256,10 +252,14 @@ public:
     auto MemoryAccess = UAV.written
                             ? (UAV.read ? Texture::MemoryAccess::acesss_readwrite : Texture::MemoryAccess::access_write)
                             : Texture::MemoryAccess::access_read;
-    auto [Handle, Metadata] =
-        GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
-    return TextureDescirptor{Handle,       Metadata,  UAV.global_coherent, ResourceKind, ResourceKindLogical,
-                             MemoryAccess, SampleType};
+    bool is_texbuf = (ResourceKindLogical == Texture::texture_buffer);
+    auto [Handle, Metadata, FallbackPtr, FallbackFmt] = GetTextureDescriptorWithFallback(
+        Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset, is_texbuf
+    );
+    return TextureDescirptor{
+        Handle, Metadata, UAV.global_coherent, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType,
+        FallbackPtr, FallbackFmt
+    };
   }
 
   virtual llvm::Optional<BufferDescriptor>
@@ -432,6 +432,8 @@ setup_binding_rootsig(
         switch (range.RangeType) {
         case D3D12_DESCRIPTOR_RANGE_TYPE_SRV: {
           for (auto &[_, srv] : shader_info->srvMap) {
+            if (srv.range.direct_heap)
+              continue;
             if (srv.range.space != range.RegisterSpace)
               continue;
             if (range_contained(srv.range, range)) {
@@ -446,6 +448,8 @@ setup_binding_rootsig(
         }
         case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
           for (auto &[_, uav] : shader_info->uavMap) {
+            if (uav.range.direct_heap)
+              continue;
             if (uav.range.space != range.RegisterSpace)
               continue;
             if (range_contained(uav.range, range)) {
@@ -459,6 +463,8 @@ setup_binding_rootsig(
           break;
         case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
           for (auto &[_, cbuf] : shader_info->cbufferMap) {
+            if (cbuf.range.direct_heap)
+              continue;
             if (cbuf.range.space != range.RegisterSpace)
               continue;
             if (range_contained(cbuf.range, range)) {
@@ -472,6 +478,8 @@ setup_binding_rootsig(
           break;
         case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
           for (auto &[_, sampler] : shader_info->samplerMap) {
+            if (sampler.range.direct_heap)
+              continue;
             if (sampler.range.space != range.RegisterSpace)
               continue;
             if (range_contained(sampler.range, range)) {
@@ -500,6 +508,8 @@ setup_binding_rootsig(
       if (!check_visibility(Parameter.ShaderVisibility))
         break;
       for (auto &[_, cbuf] : shader_info->cbufferMap) {
+        if (cbuf.range.direct_heap)
+          continue;
         if (cbuf.range.lower_bound == constants.ShaderRegister && cbuf.range.space == constants.RegisterSpace) {
           auto range_id = cbuf.range.range_id;
           binding_map->ConstantBuffers[range_id] = {cbuf, (~0u - 1)};
@@ -516,6 +526,8 @@ setup_binding_rootsig(
       if (!check_visibility(Parameter.ShaderVisibility))
         break;
       for (auto &[_, cbuf] : shader_info->cbufferMap) {
+        if (cbuf.range.direct_heap)
+          continue;
         if (cbuf.range.lower_bound == descriptor.ShaderRegister && cbuf.range.space == descriptor.RegisterSpace) {
           auto range_id = cbuf.range.range_id;
           binding_map->ConstantBuffers[range_id] = {cbuf, ~0u};
@@ -532,6 +544,8 @@ setup_binding_rootsig(
       if (!check_visibility(Parameter.ShaderVisibility))
         break;
       for (auto &[_, srv] : shader_info->srvMap) {
+        if (srv.range.direct_heap)
+          continue;
         if (srv.range.lower_bound == descriptor.ShaderRegister && srv.range.space == descriptor.RegisterSpace) {
           assert(srv.resource_type == shader::common::ResourceType::NonApplicable);
           auto range_id = srv.range.range_id;
@@ -550,6 +564,8 @@ setup_binding_rootsig(
       if (!check_visibility(Parameter.ShaderVisibility))
         break;
       for (auto &[_, uav] : shader_info->uavMap) {
+        if (uav.range.direct_heap)
+          continue;
         if (uav.range.lower_bound == descriptor.ShaderRegister && uav.range.space == descriptor.RegisterSpace) {
           assert(uav.resource_type == shader::common::ResourceType::NonApplicable);
           auto range_id = uav.range.range_id;
@@ -559,6 +575,42 @@ setup_binding_rootsig(
       }
       break;
     }
+    }
+  }
+
+  if (root_sig.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) {
+    auto direct_res_index = builder.DefineBuffer(
+        "direct_resource_heap", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++
+    );
+    for (auto &[_, srv] : shader_info->srvMap) {
+      if (!srv.range.direct_heap)
+        continue;
+      binding_map->SRVs[srv.range.range_id] = {srv, 0};
+      binding_map->SRVs[srv.range.range_id].first.arg_index = direct_res_index;
+    }
+    for (auto &[_, uav] : shader_info->uavMap) {
+      if (!uav.range.direct_heap)
+        continue;
+      binding_map->UAVs[uav.range.range_id] = {uav, 0};
+      binding_map->UAVs[uav.range.range_id].first.arg_index = direct_res_index;
+    }
+    for (auto &[_, cbuf] : shader_info->cbufferMap) {
+      if (!cbuf.range.direct_heap)
+        continue;
+      binding_map->ConstantBuffers[cbuf.range.range_id] = {cbuf, 0};
+      binding_map->ConstantBuffers[cbuf.range.range_id].first.arg_index = direct_res_index;
+    }
+  }
+
+  if (root_sig.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
+    auto direct_samp_index = builder.DefineBuffer(
+        "direct_sampler_heap", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++
+    );
+    for (auto &[_, sampler] : shader_info->samplerMap) {
+      if (!sampler.range.direct_heap)
+        continue;
+      binding_map->Samplers[sampler.range.range_id] = {sampler, 0};
+      binding_map->Samplers[sampler.range.range_id].first.arg_index = direct_samp_index;
     }
   }
 
@@ -581,6 +633,8 @@ setup_binding_rootsig(
     auto &State = root_sig.pStaticSamplers[i];
 
     for (auto &[_, sampler] : shader_info->samplerMap) {
+      if (sampler.range.direct_heap)
+        continue;
       if (sampler.range.space != State.RegisterSpace)
         continue;
       if (sampler.range.lower_bound != State.ShaderRegister)
@@ -603,6 +657,351 @@ setup_binding_rootsig(
       .arg_name = "static_samplers",
       .raster_order_group = {},
   });
+
+  return binding_map;
+}
+
+class RTRootSignatureBindingMap : public RootSignatureBindingMap {
+public:
+  static constexpr uint32_t kLocalArgFlag = 0x40000000u;
+
+  struct LocalParamInfo {
+    uint32_t byte_offset = 0;
+    llvm::Type *elem_type = nullptr;
+    uint32_t elem_addrspace = 1;
+  };
+
+  llvm::StructType *GlobalStructType = nullptr;
+  uint32_t RTStateArgIdx = 0;
+  std::vector<LocalParamInfo> LocalParams;
+
+  llvm::Value *
+  EmitGetRecordPtr(llvm::air::AIRBuilder &AIR) {
+    auto &B = AIR.builder;
+    auto Fn = B.GetInsertBlock()->getParent();
+    auto *Mod = Fn->getParent();
+    auto *i64_ty = B.getInt64Ty();
+    auto *i8_ptr = B.getInt8PtrTy(0);
+    auto *rec_fn = Mod->getFunction("dxmt.rt.get_record_ptr");
+    if (!rec_fn) {
+      auto *fty = llvm::FunctionType::get(i64_ty, {i8_ptr}, false);
+      rec_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, "dxmt.rt.get_record_ptr", Mod);
+      rec_fn->addFnAttr(llvm::Attribute::AlwaysInline);
+    }
+    return B.CreateCall(rec_fn, {Fn->getArg(RTStateArgIdx)});
+  }
+
+  llvm::Value *
+  GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) override {
+    auto &B = AIR.builder;
+    auto Fn = B.GetInsertBlock()->getParent();
+    if (Index & kLocalArgFlag) {
+      uint32_t li = Index & ~kLocalArgFlag;
+      const auto &lp = LocalParams[li];
+      llvm::Value *rec_va = EmitGetRecordPtr(AIR);
+      llvm::Value *field_va = lp.byte_offset ? B.CreateAdd(rec_va, B.getInt64(lp.byte_offset)) : rec_va;
+      llvm::Value *va_ptr = B.CreateIntToPtr(field_va, B.getInt64Ty()->getPointerTo(1));
+      llvm::Value *loaded_va = B.CreateLoad(B.getInt64Ty(), va_ptr);
+      return B.CreateIntToPtr(loaded_va, lp.elem_type);
+    }
+    auto *Arg = B.CreatePointerCast(Fn->getArg(TableIndex), GlobalStructType->getPointerTo(2));
+    return B.CreateLoad(GlobalStructType->getElementType(Index), B.CreateStructGEP(GlobalStructType, Arg, Index));
+  }
+
+  llvm::Value *
+  GetRootConstantPointer(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) override {
+    auto &B = AIR.builder;
+    auto Fn = B.GetInsertBlock()->getParent();
+    if (Index & kLocalArgFlag) {
+      uint32_t li = Index & ~kLocalArgFlag;
+      const auto &lp = LocalParams[li];
+      llvm::Value *rec_va = EmitGetRecordPtr(AIR);
+      llvm::Value *field_va = lp.byte_offset ? B.CreateAdd(rec_va, B.getInt64(lp.byte_offset)) : rec_va;
+      return B.CreateIntToPtr(field_va, AIR.getIntTy(4)->getPointerTo(1));
+    }
+    auto *Arg = B.CreatePointerCast(Fn->getArg(TableIndex), GlobalStructType->getPointerTo(2));
+    return B.CreatePointerCast(B.CreateStructGEP(GlobalStructType, Arg, Index), AIR.getIntTy(4)->getPointerTo(2));
+  }
+};
+
+std::unique_ptr<BindingMap>
+setup_binding_rt_rootsig(
+    const ShaderInfo *shader_info, llvm::Module &module,
+    const void *global_rs_bytecode, size_t global_rs_length,
+    const void *local_rs_bytecode, size_t local_rs_length,
+    uint32_t rt_state_arg_idx, uint32_t global_rs_arg_idx, uint32_t static_sampler_arg_idx
+) {
+  using namespace microsoft;
+  using namespace dxmt::dxbc;
+  using namespace dxmt::air;
+  using namespace dxmt::shader::common;
+
+  auto binding_map = std::make_unique<RTRootSignatureBindingMap>();
+  binding_map->RTStateArgIdx = rt_state_arg_idx;
+  binding_map->RootSignatureArgumentIndex = global_rs_arg_idx;
+  binding_map->StaticSamplerArgumentIndex = static_sampler_arg_idx;
+
+  auto range_contained = [](const ResourceRange &range, const D3D12_DESCRIPTOR_RANGE1 &range_rootsig) -> bool {
+    if (range.lower_bound < range_rootsig.BaseShaderRegister)
+      return false;
+    if (range_rootsig.NumDescriptors == ~0u)
+      return true;
+    uint64_t rs_end = uint64_t(range_rootsig.BaseShaderRegister) + range_rootsig.NumDescriptors;
+    if (range.lower_bound >= rs_end)
+      return false;
+    if (range.size == ~0u)
+      return true;
+    return uint64_t(range.lower_bound) + range.size <= rs_end;
+  };
+
+  auto parse_rs = [](const void *bc, RootSignatureDeserializer &deser) -> bool {
+    if (!bc)
+      return false;
+    const void *pRaw = nullptr;
+    UINT rawSz = 0;
+    if (FAILED(microsoft::DXBCGetRootSignature(bc, &pRaw, &rawSz)))
+      return false;
+    return SUCCEEDED(deser.Deserialize(pRaw, rawSz));
+  };
+
+  air::ArgumentBufferBuilder global_builder;
+  unsigned inc_attr = 0;
+
+  RootSignatureDeserializer global_deser;
+  if (parse_rs(global_rs_bytecode, global_deser)) {
+    const auto &rs = global_deser.desc_1_1_.Desc_1_1;
+    for (unsigned i = 0; i < rs.NumParameters; i++) {
+      const auto &Parameter = rs.pParameters[i];
+      switch (Parameter.ParameterType) {
+      case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+        auto &table = Parameter.DescriptorTable;
+        unsigned descriptor_offset = 0;
+        auto table_index = global_builder.DefineBuffer(
+            "gtable" + std::to_string(i), AddressSpace::constant, MemoryAccess::read, msl_int, inc_attr++
+        );
+        for (unsigned j = 0; j < table.NumDescriptorRanges; j++) {
+          auto &range = table.pDescriptorRanges[j];
+          auto calc_off = range.OffsetInDescriptorsFromTableStart == ~0u
+                              ? descriptor_offset
+                              : range.OffsetInDescriptorsFromTableStart;
+          descriptor_offset = calc_off + range.NumDescriptors;
+          if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
+            for (auto &[_, srv] : shader_info->srvMap) {
+              if (!srv.range.direct_heap && srv.range.space == range.RegisterSpace && range_contained(srv.range, range)) {
+                binding_map->SRVs[srv.range.range_id] = {srv, calc_off + (srv.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->SRVs[srv.range.range_id].first.arg_index = table_index;
+              }
+            }
+          } else if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+            for (auto &[_, uav] : shader_info->uavMap) {
+              if (!uav.range.direct_heap && uav.range.space == range.RegisterSpace && range_contained(uav.range, range)) {
+                binding_map->UAVs[uav.range.range_id] = {uav, calc_off + (uav.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->UAVs[uav.range.range_id].first.arg_index = table_index;
+              }
+            }
+          } else if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+            for (auto &[_, cb] : shader_info->cbufferMap) {
+              if (!cb.range.direct_heap && cb.range.space == range.RegisterSpace && range_contained(cb.range, range)) {
+                binding_map->ConstantBuffers[cb.range.range_id] = {cb, calc_off + (cb.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = table_index;
+              }
+            }
+          } else if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+            for (auto &[_, s] : shader_info->samplerMap) {
+              if (!s.range.direct_heap && s.range.space == range.RegisterSpace && range_contained(s.range, range)) {
+                binding_map->Samplers[s.range.range_id] = {s, calc_off + (s.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->Samplers[s.range.range_id].first.arg_index = table_index;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+        auto &constants = Parameter.Constants;
+        auto qwords = (constants.Num32BitValues >> 1) + (constants.Num32BitValues & 1);
+        auto first = global_builder.DefineInteger64("gconst" + std::to_string(i), inc_attr++);
+        for (unsigned x = 1; x < qwords; x++)
+          global_builder.DefineInteger64("gconst" + std::to_string(i) + "_" + std::to_string(x), inc_attr++);
+        for (auto &[_, cb] : shader_info->cbufferMap) {
+          if (!cb.range.direct_heap && cb.range.lower_bound == constants.ShaderRegister &&
+              cb.range.space == constants.RegisterSpace) {
+            binding_map->ConstantBuffers[cb.range.range_id] = {cb, (~0u - 1)};
+            binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = first;
+          }
+        }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_CBV: {
+        auto &descriptor = Parameter.Descriptor;
+        auto idx = global_builder.DefineBuffer("gcb" + std::to_string(i), AddressSpace::constant, MemoryAccess::read, msl_uint4, inc_attr++);
+        for (auto &[_, cb] : shader_info->cbufferMap) {
+          if (!cb.range.direct_heap && cb.range.lower_bound == descriptor.ShaderRegister &&
+              cb.range.space == descriptor.RegisterSpace) {
+            binding_map->ConstantBuffers[cb.range.range_id] = {cb, ~0u};
+            binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = idx;
+          }
+        }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_SRV: {
+        auto &descriptor = Parameter.Descriptor;
+        auto idx = global_builder.DefineBuffer("gt" + std::to_string(i), AddressSpace::device, MemoryAccess::read, msl_uint, inc_attr++);
+        for (auto &[_, srv] : shader_info->srvMap) {
+          if (!srv.range.direct_heap && srv.range.lower_bound == descriptor.ShaderRegister &&
+              srv.range.space == descriptor.RegisterSpace) {
+            binding_map->SRVs[srv.range.range_id] = {srv, ~0u};
+            binding_map->SRVs[srv.range.range_id].first.arg_index = idx;
+          }
+        }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_UAV: {
+        auto &descriptor = Parameter.Descriptor;
+        auto idx = global_builder.DefineBuffer("gu" + std::to_string(i), AddressSpace::device, MemoryAccess::read_write, msl_uint, inc_attr++);
+        for (auto &[_, uav] : shader_info->uavMap) {
+          if (!uav.range.direct_heap && uav.range.lower_bound == descriptor.ShaderRegister &&
+              uav.range.space == descriptor.RegisterSpace) {
+            binding_map->UAVs[uav.range.range_id] = {uav, ~0u};
+            binding_map->UAVs[uav.range.range_id].first.arg_index = idx;
+          }
+        }
+        break;
+      }
+      }
+    }
+    if (rs.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) {
+      auto dh = global_builder.DefineBuffer("gdirect_res", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attr++);
+      for (auto &[_, srv] : shader_info->srvMap)
+        if (srv.range.direct_heap) { binding_map->SRVs[srv.range.range_id] = {srv, 0}; binding_map->SRVs[srv.range.range_id].first.arg_index = dh; }
+      for (auto &[_, uav] : shader_info->uavMap)
+        if (uav.range.direct_heap) { binding_map->UAVs[uav.range.range_id] = {uav, 0}; binding_map->UAVs[uav.range.range_id].first.arg_index = dh; }
+      for (auto &[_, cb] : shader_info->cbufferMap)
+        if (cb.range.direct_heap) { binding_map->ConstantBuffers[cb.range.range_id] = {cb, 0}; binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = dh; }
+    }
+    if (rs.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
+      auto ds = global_builder.DefineBuffer("gdirect_samp", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attr++);
+      for (auto &[_, s] : shader_info->samplerMap)
+        if (s.range.direct_heap) { binding_map->Samplers[s.range.range_id] = {s, 0}; binding_map->Samplers[s.range.range_id].first.arg_index = ds; }
+    }
+    for (unsigned i = 0; i < rs.NumStaticSamplers; i++) {
+      const auto &State = rs.pStaticSamplers[i];
+      for (auto &[_, s] : shader_info->samplerMap) {
+        if (!s.range.direct_heap && s.range.space == State.RegisterSpace &&
+            State.ShaderRegister >= s.range.lower_bound &&
+            (s.range.size == ~0u || State.ShaderRegister < s.range.lower_bound + s.range.size)) {
+          binding_map->Samplers[s.range.range_id] = {s, ~0u};
+          binding_map->Samplers[s.range.range_id].first.arg_index = i;
+        }
+      }
+    }
+  }
+  auto [gtype, _meta] = global_builder.Build(module.getContext(), module.getDataLayout());
+  binding_map->GlobalStructType = gtype;
+
+  RootSignatureDeserializer local_deser;
+  if (parse_rs(local_rs_bytecode, local_deser)) {
+    const auto &lrs = local_deser.desc_1_1_.Desc_1_1;
+    uint32_t sbt_off = 0;
+    auto *i32_ty = llvm::Type::getInt32Ty(module.getContext());
+    auto *i32_v4 = llvm::FixedVectorType::get(i32_ty, 4);
+    for (unsigned i = 0; i < lrs.NumParameters; i++) {
+      const auto &Parameter = lrs.pParameters[i];
+      switch (Parameter.ParameterType) {
+      case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+        sbt_off = (sbt_off + 7u) & ~7u;
+        uint32_t li = static_cast<uint32_t>(binding_map->LocalParams.size()) | RTRootSignatureBindingMap::kLocalArgFlag;
+        binding_map->LocalParams.push_back({sbt_off, i32_ty->getPointerTo(2), 2});
+        sbt_off += 8u;
+        auto &table = Parameter.DescriptorTable;
+        unsigned descriptor_offset = 0;
+        for (unsigned j = 0; j < table.NumDescriptorRanges; j++) {
+          auto &range = table.pDescriptorRanges[j];
+          auto calc_off = range.OffsetInDescriptorsFromTableStart == ~0u ? descriptor_offset : range.OffsetInDescriptorsFromTableStart;
+          descriptor_offset = calc_off + range.NumDescriptors;
+          if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
+            for (auto &[_, srv] : shader_info->srvMap)
+              if (!srv.range.direct_heap && srv.range.space == range.RegisterSpace && range_contained(srv.range, range)) {
+                binding_map->SRVs[srv.range.range_id] = {srv, calc_off + (srv.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->SRVs[srv.range.range_id].first.arg_index = li;
+              }
+          } else if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+            for (auto &[_, uav] : shader_info->uavMap)
+              if (!uav.range.direct_heap && uav.range.space == range.RegisterSpace && range_contained(uav.range, range)) {
+                binding_map->UAVs[uav.range.range_id] = {uav, calc_off + (uav.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->UAVs[uav.range.range_id].first.arg_index = li;
+              }
+          } else if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+            for (auto &[_, cb] : shader_info->cbufferMap)
+              if (!cb.range.direct_heap && cb.range.space == range.RegisterSpace && range_contained(cb.range, range)) {
+                binding_map->ConstantBuffers[cb.range.range_id] = {cb, calc_off + (cb.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = li;
+              }
+          } else if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+            for (auto &[_, s] : shader_info->samplerMap)
+              if (!s.range.direct_heap && s.range.space == range.RegisterSpace && range_contained(s.range, range)) {
+                binding_map->Samplers[s.range.range_id] = {s, calc_off + (s.range.lower_bound - range.BaseShaderRegister)};
+                binding_map->Samplers[s.range.range_id].first.arg_index = li;
+              }
+          }
+        }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+        uint32_t li = static_cast<uint32_t>(binding_map->LocalParams.size()) | RTRootSignatureBindingMap::kLocalArgFlag;
+        binding_map->LocalParams.push_back({sbt_off, i32_v4->getPointerTo(1), 1});
+        sbt_off += Parameter.Constants.Num32BitValues * 4u;
+        for (auto &[_, cb] : shader_info->cbufferMap) {
+          if (!cb.range.direct_heap && cb.range.lower_bound == Parameter.Constants.ShaderRegister &&
+              cb.range.space == Parameter.Constants.RegisterSpace) {
+            binding_map->ConstantBuffers[cb.range.range_id] = {cb, (~0u - 1)};
+            binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = li;
+          }
+        }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_CBV: {
+        sbt_off = (sbt_off + 7u) & ~7u;
+        uint32_t li = static_cast<uint32_t>(binding_map->LocalParams.size()) | RTRootSignatureBindingMap::kLocalArgFlag;
+        binding_map->LocalParams.push_back({sbt_off, i32_v4->getPointerTo(2), 2});
+        sbt_off += 8u;
+        for (auto &[_, cb] : shader_info->cbufferMap)
+          if (!cb.range.direct_heap && cb.range.lower_bound == Parameter.Descriptor.ShaderRegister &&
+              cb.range.space == Parameter.Descriptor.RegisterSpace) {
+            binding_map->ConstantBuffers[cb.range.range_id] = {cb, ~0u};
+            binding_map->ConstantBuffers[cb.range.range_id].first.arg_index = li;
+          }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_SRV: {
+        sbt_off = (sbt_off + 7u) & ~7u;
+        uint32_t li = static_cast<uint32_t>(binding_map->LocalParams.size()) | RTRootSignatureBindingMap::kLocalArgFlag;
+        binding_map->LocalParams.push_back({sbt_off, i32_ty->getPointerTo(1), 1});
+        sbt_off += 8u;
+        for (auto &[_, srv] : shader_info->srvMap)
+          if (!srv.range.direct_heap && srv.range.lower_bound == Parameter.Descriptor.ShaderRegister &&
+              srv.range.space == Parameter.Descriptor.RegisterSpace) {
+            binding_map->SRVs[srv.range.range_id] = {srv, ~0u};
+            binding_map->SRVs[srv.range.range_id].first.arg_index = li;
+          }
+        break;
+      }
+      case D3D12_ROOT_PARAMETER_TYPE_UAV: {
+        sbt_off = (sbt_off + 7u) & ~7u;
+        uint32_t li = static_cast<uint32_t>(binding_map->LocalParams.size()) | RTRootSignatureBindingMap::kLocalArgFlag;
+        binding_map->LocalParams.push_back({sbt_off, i32_ty->getPointerTo(1), 1});
+        sbt_off += 8u;
+        for (auto &[_, uav] : shader_info->uavMap)
+          if (!uav.range.direct_heap && uav.range.lower_bound == Parameter.Descriptor.ShaderRegister &&
+              uav.range.space == Parameter.Descriptor.RegisterSpace) {
+            binding_map->UAVs[uav.range.range_id] = {uav, ~0u};
+            binding_map->UAVs[uav.range.range_id].first.arg_index = li;
+          }
+        break;
+      }
+      }
+    }
+  }
 
   return binding_map;
 }

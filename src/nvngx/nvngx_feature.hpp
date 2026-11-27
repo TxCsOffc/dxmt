@@ -9,6 +9,12 @@ struct CommonFeature {
   NVNGX_FEATURE feature;
 };
 
+struct DLSSGFeature : CommonFeature {
+  uint32_t width;
+  uint32_t height;
+  long long last_counter;
+};
+
 struct DLSSFeature : CommonFeature {
   uint32_t width;
   uint32_t height;
@@ -17,6 +23,15 @@ struct DLSSFeature : CommonFeature {
   int quality;
   int flag;
   int enable_output_subrects;
+};
+
+struct DLSSDFeature : CommonFeature {
+  uint32_t width;
+  uint32_t height;
+  uint32_t target_width;
+  uint32_t target_height;
+  int quality;
+  int flag;
 };
 
 }

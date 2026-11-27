@@ -8,8 +8,103 @@
 #include "util_string.hpp"
 #include "wsi_window.hpp"
 #include "Metal.hpp"
+#include <mutex>
+#include <vector>
+#include <algorithm>
 
 namespace dxmt {
+
+/* DXGI status notifications. Occlusion: a watcher thread posts the registered message / sets the registered event
+ * when a registered window becomes occluded (hidden or minimized) or visible again. Stereo status never changes
+ * (stereo is not available), so stereo registrations are kept but never fire. */
+class DXGIStatusRegistry {
+public:
+  static DXGIStatusRegistry &
+  get() {
+    static DXGIStatusRegistry r;
+    return r;
+  }
+
+  DWORD
+  add(bool occlusion, HWND hwnd, UINT msg, HANDLE event) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry e{};
+    e.cookie = ++next_cookie_;
+    e.occlusion = occlusion;
+    e.hwnd = hwnd;
+    e.msg = msg;
+    if (event)
+      DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &e.event, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    e.occluded = occlusion && IsOccluded(hwnd);
+    entries_.push_back(e);
+    if (occlusion && !thread_) {
+      stop_ = false;
+      thread_ = CreateThread(nullptr, 0, &DXGIStatusRegistry::Run, this, 0, nullptr);
+    }
+    return e.cookie;
+  }
+
+  void
+  remove(bool occlusion, DWORD cookie) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->cookie == cookie && it->occlusion == occlusion) {
+        if (it->event)
+          CloseHandle(it->event);
+        entries_.erase(it);
+        return;
+      }
+    }
+  }
+
+private:
+  struct Entry {
+    DWORD cookie;
+    bool occlusion;
+    HWND hwnd;
+    UINT msg;
+    HANDLE event;
+    bool occluded;
+  };
+
+  static bool
+  IsOccluded(HWND hwnd) {
+    if (!hwnd)
+      return false;
+    return !IsWindowVisible(hwnd) || IsIconic(hwnd);
+  }
+
+  static DWORD WINAPI
+  Run(void *ctx) {
+    auto self = static_cast<DXGIStatusRegistry *>(ctx);
+    for (;;) {
+      Sleep(100);
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      for (auto &e : self->entries_) {
+        if (!e.occlusion)
+          continue;
+        /* an event registration watches the window the application associated with the factory, else the
+         * foreground window of this process */
+        HWND hwnd = e.hwnd ? e.hwnd : GetForegroundWindow();
+        bool occluded = IsOccluded(hwnd);
+        if (occluded == e.occluded)
+          continue;
+        e.occluded = occluded;
+        if (e.hwnd && e.msg)
+          PostMessageW(e.hwnd, e.msg, 0, 0);
+        if (e.event)
+          SetEvent(e.event);
+      }
+    }
+    return 0;
+  }
+
+  std::mutex mutex_;
+  std::vector<Entry> entries_;
+  DWORD next_cookie_ = 0;
+  HANDLE thread_ = nullptr;
+  bool stop_ = false;
+};
 
 Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
                                    IDXGIFactory2 *pFactory, Config &config);
@@ -143,9 +238,10 @@ public:
       IUnknown *pDevice, IUnknown *pWindow, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
     InitReturnPtr(ppSwapChain);
-
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    /* CoreWindow exists only for UWP apps; for a desktop process DXGI rejects the call the same way */
+    if (!pDevice || !pWindow || !pDesc || !ppSwapChain)
+      return DXGI_ERROR_INVALID_CALL;
+    return DXGI_ERROR_INVALID_CALL;
   }
 
   DXMT_HOTPATCHABLE
@@ -153,9 +249,27 @@ public:
       IUnknown *pDevice, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
     InitReturnPtr(ppSwapChain);
-
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!pDevice || !pDesc || !ppSwapChain)
+      return DXGI_ERROR_INVALID_CALL;
+    /* A composition swap chain has no window of its own; DirectComposition would attach it to a visual. Back it
+     * with a hidden window of the requested size so that rendering and Present work; nothing is shown. */
+    static ATOM cls = 0;
+    if (!cls) {
+      WNDCLASSW wc{};
+      wc.lpfnWndProc = DefWindowProcW;
+      wc.hInstance = GetModuleHandleW(nullptr);
+      wc.lpszClassName = L"DXMTCompositionSwapChain";
+      cls = RegisterClassW(&wc);
+    }
+    HWND hwnd = CreateWindowExW(
+        WS_EX_NOACTIVATE, L"DXMTCompositionSwapChain", L"", WS_POPUP, 0, 0, std::max(1u, pDesc->Width),
+        std::max(1u, pDesc->Height), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr
+    );
+    if (!hwnd)
+      return E_FAIL;
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs{};
+    fs.Windowed = TRUE;
+    return CreateSwapChainForHwnd(pDevice, hwnd, pDesc, &fs, pRestrictToOutput, ppSwapChain);
   }
 
   HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter,
@@ -211,8 +325,17 @@ public:
 
   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource,
                                                          LUID *pLuid) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!hResource || !pLuid)
+      return DXGI_ERROR_INVALID_CALL;
+    /* shared resources live on the (single) Metal device */
+    Com<IDXGIAdapter1> adapter;
+    HRESULT hr = this->EnumAdapters1(0, &adapter);
+    if (FAILED(hr))
+      return hr;
+    DXGI_ADAPTER_DESC desc;
+    adapter->GetDesc(&desc);
+    *pLuid = desc.AdapterLuid;
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND WindowHandle,
@@ -228,35 +351,43 @@ public:
 
   HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(
       HWND WindowHandle, UINT wMsg, DWORD *pdwCookie) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!WindowHandle || !pdwCookie || wMsg < WM_USER)
+      return DXGI_ERROR_INVALID_CALL;
+    *pdwCookie = DXGIStatusRegistry::get().add(true, WindowHandle, wMsg, nullptr);
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE RegisterStereoStatusEvent(HANDLE hEvent,
                                                       DWORD *pdwCookie) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!hEvent || !pdwCookie)
+      return DXGI_ERROR_INVALID_CALL;
+    *pdwCookie = DXGIStatusRegistry::get().add(false, nullptr, 0, hEvent);
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE RegisterStereoStatusWindow(HWND WindowHandle,
                                                        UINT wMsg,
                                                        DWORD *pdwCookie) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!WindowHandle || !pdwCookie || wMsg < WM_USER)
+      return DXGI_ERROR_INVALID_CALL;
+    *pdwCookie = DXGIStatusRegistry::get().add(false, WindowHandle, wMsg, nullptr);
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE
   RegisterOcclusionStatusEvent(HANDLE hEvent, DWORD *pdwCookie) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!hEvent || !pdwCookie)
+      return DXGI_ERROR_INVALID_CALL;
+    *pdwCookie = DXGIStatusRegistry::get().add(true, associated_window_, 0, hEvent);
+    return S_OK;
   }
 
   void STDMETHODCALLTYPE UnregisterStereoStatus(DWORD dwCookie) final {
-    ERR("Not implemented");
+    DXGIStatusRegistry::get().remove(false, dwCookie);
   }
 
   void STDMETHODCALLTYPE UnregisterOcclusionStatus(DWORD dwCookie) final {
-    ERR("Not implemented");
+    DXGIStatusRegistry::get().remove(true, dwCookie);
   }
 
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
@@ -281,8 +412,15 @@ public:
 
   HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID iid,
                                             void **adapter) override {
-    ERR("DXGIFactory::EnumWrapAdapter: not implemented");
-    return DXGI_ERROR_NOT_FOUND;
+    InitReturnPtr(adapter);
+    if (!adapter)
+      return DXGI_ERROR_INVALID_CALL;
+    /* there is no software rasterizer: the Metal adapter serves WARP requests */
+    Com<IDXGIAdapter1> hw;
+    HRESULT hr = this->EnumAdapters1(0, &hw);
+    if (FAILED(hr))
+      return hr;
+    return hw->QueryInterface(iid, adapter);
   };
 
   HRESULT STDMETHODCALLTYPE

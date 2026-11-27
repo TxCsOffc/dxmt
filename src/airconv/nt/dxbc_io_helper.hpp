@@ -30,7 +30,7 @@ public:
 
   llvm::Error PullVertexInput(
       uint32_t VertexBufferTableArgumentIndex, uint32_t ToRegister, uint32_t Mask,
-      SM50_IA_INPUT_ELEMENT ElementInfo, uint32_t SlotMask
+      SM50_IA_INPUT_ELEMENT ElementInfo, uint32_t SlotMask, bool StoreAsHalf = false
   );
 
   llvm::Error InitializeVertexIDInput(uint32_t ToRegister, uint32_t Mask);
@@ -50,6 +50,13 @@ public:
 
   llvm::Value *
   PopulateOutputFixUnorm(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);
+
+  /* float32 output into a small float render target: clamp finite overflow to the format's max
+   * (D3D converts with round-to-zero, so it never makes INF; Metal rounds to nearest and does). */
+  llvm::Value *
+  PopulateOutputClampFloat(
+      uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement, const float MaxValue[4]
+  );
 
   llvm::Value *
   PopulateOutputSanitizePosition(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);
@@ -91,6 +98,15 @@ private:
   llvm::Value *ExtendToVec4(llvm::Value *Value);
   llvm::Value *ToDesiredTypeFromIntVec4(llvm::Value *Vec4, llvm::Type *Desired, uint32_t Mask);
   llvm::Value *GetFloat4Splat(float Value);
+
+public:
+  /* for prologues/epilogues that emit their own IR (e.g. depth bounds emulation) */
+  llvm::air::AIRBuilder &AIR() { return air; }
+  llvm::IRBuilderBase &IR() { return ir; }
+  llvm::Function *Function() { return function; }
+  void SetRaytracingVATableArg(uint32_t FromFunctionArgumentIndex);
+
+private:
 
   llvm::air::AIRBuilder &air;
   llvm::IRBuilderBase &ir;

@@ -31,10 +31,16 @@ public:
       MTLD3D12DeviceChild<MTLD3D12Fence>(pDevice),
       flags_(flags) {}
 
+  ~MTLD3D12FenceImpl() {
+    if (fence)
+      device_->TrackFence(fence.ptr(), false);
+  }
+
   HRESULT
   Initialize(UINT64 InitialValue) {
     fence = new Fence(device_->GetMTLDevice());
     fence->signal(InitialValue);
+    device_->TrackFence(fence.ptr(), true);
     return S_OK;
   }
 

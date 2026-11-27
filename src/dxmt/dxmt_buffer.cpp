@@ -18,6 +18,7 @@
 
 #include "dxmt_buffer.hpp"
 #include "dxmt_format.hpp"
+#include "log/log.hpp"
 #include "thread.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
@@ -32,8 +33,8 @@ std::atomic_uint64_t global_buffer_seq = {0};
 BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
     info_(info),
     flags_(flags) {
-  // (sub)allocate a minimum of 256B buffer so that texture can be created
-  info_.length = std::max(info_.length, 256ull);
+  // (sub)allocate a minimum of 256B buffer and align to 64B so texture buffers meet linear alignment
+  info_.length = align<uint64_t>(std::max(info_.length, 256ull), 64ull);
   suballocation_size_ = info_.length;
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
     suballocation_size_ = align(info_.length, 16);
@@ -66,6 +67,18 @@ BufferAllocation::BufferAllocation(
     assert(0 && "heap doesn't support placed buffer");
   }
   obj_ = heap.newBuffer(info_, heap_offset);
+  gpuAddress_ = info_.gpu_address;
+  mappedMemory_ = info_.memory.get_accessible_or_null();
+}
+
+BufferAllocation::BufferAllocation(
+    WMT::Reference<WMT::Buffer> &&obj, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
+) :
+    obj_(std::move(obj)),
+    info_(info),
+    flags_(flags) {
+  suballocation_size_ = info_.length;
+  fenceTrackers.resize(suballocation_count_);
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get_accessible_or_null();
 }
@@ -122,11 +135,12 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     auto format = viewDescriptors_[version].format;
     auto texel_size = MTLGetTexelSize(format);
     assert(texel_size);
-    assert(!(allocation->suballocation_size_ & (texel_size - 1)));
+    auto min_align = std::max<uint64_t>(device_.minimumLinearTextureAlignmentForPixelFormat(format), texel_size);
     auto total_length = allocation->suballocation_size_ * allocation->suballocation_count_;
-    WMTTextureInfo info;
+    auto usable_length = (total_length / min_align) * min_align;
+    WMTTextureInfo info{};
     info.type = WMTTextureTypeTextureBuffer;
-    info.width = total_length / (uint64_t)texel_size;
+    info.width = usable_length / (uint64_t)texel_size;
     info.height = 1;
     info.depth = 1;
     info.array_length = 1;
@@ -136,7 +150,9 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     info.options = allocation->info_.options;
     auto usage = WMTTextureUsageShaderRead;
     if (!allocation->flags().test(BufferAllocationFlag::GpuReadonly) &&
-       ( allocation->flags().test(BufferAllocationFlag::GpuManaged) ||  allocation->flags().test(BufferAllocationFlag::GpuPrivate))) {
+        (allocation->flags().test(BufferAllocationFlag::GpuManaged) ||
+         allocation->flags().test(BufferAllocationFlag::GpuPrivate) ||
+         allocation->flags().test(BufferAllocationFlag::GpuWritable))) {
       usage |= WMTTextureUsageShaderWrite;
       if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
           (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8))) {
@@ -145,10 +161,18 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     }
     info.usage = usage;
 
-    auto view = allocation->obj_.newTexture(info, 0, total_length);
+    WMT::Reference<WMT::Texture> view;
+    if (!allocation->flags().test(BufferAllocationFlag::Sparse) && usable_length > 0 && info.width > 0) {
+      view = allocation->obj_.newTexture(info, 0, usable_length);
+      if (!view) {
+        ERR("Buffer::prepareAllocationViews: newTexture(TextureBuffer) failed, format=", (unsigned)format,
+            " total_length=", total_length, " usable_length=", usable_length, " width=", info.width,
+            " options=", (unsigned)info.options, " usage=", (unsigned)info.usage);
+      }
+    }
 
     allocation->cached_view_.push_back(std::make_unique<BufferView>(
-        std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
+        std::move(view), view ? info.gpu_resource_id : 0, allocation->suballocation_size_ / texel_size
     ));
   }
   allocation->version_ = version_;
@@ -205,6 +229,21 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
   info.options = options;
   flags.set(BufferAllocationFlag::AllocatedOnHeap);
   return new BufferAllocation(device_, info, flags, heap, heap_offset);
+};
+
+Rc<BufferAllocation>
+Buffer::allocateSparse(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size) {
+  WMTBufferInfo info;
+  info.memory.set(0);
+  info.length = align<uint64_t>(std::max<uint64_t>(length_, 65536ull), 65536ull);
+  info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
+  flags.set(BufferAllocationFlag::GpuPrivate);
+  flags.set(BufferAllocationFlag::NoTracking);
+  flags.set(BufferAllocationFlag::Sparse);
+  auto obj = device_.newPlacementSparseBuffer(info, page_size);
+  if (!obj)
+    return nullptr;
+  return new BufferAllocation(std::move(obj), info, flags);
 };
 
 Rc<BufferAllocation>

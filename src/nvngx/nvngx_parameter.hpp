@@ -218,6 +218,13 @@ public:
     values_.clear();
   }
 
+  template <typename Fn>
+  void
+  ForEach(Fn &&fn) const {
+    for (const auto &kv : values_)
+      fn(kv.first, kv.second);
+  }
+
 private:
   std::unordered_map<std::string, Parameter> values_;
 

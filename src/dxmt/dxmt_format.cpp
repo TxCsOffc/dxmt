@@ -851,12 +851,12 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
   }
   case DXGI_FORMAT_R8G8_B8G8_UNORM: {
     description.PixelFormat = WMTPixelFormatBGRG422;
-    description.BytesPerTexel = 4;
+    description.BytesPerTexel = 2; /* 4 bytes per 2x1 block */
     break;
   }
   case DXGI_FORMAT_G8R8_G8B8_UNORM: {
     description.PixelFormat = WMTPixelFormatGBGR422;
-    description.BytesPerTexel = 4;
+    description.BytesPerTexel = 2; /* 4 bytes per 2x1 block */
     break;
   }
   case DXGI_FORMAT_BC1_TYPELESS: {

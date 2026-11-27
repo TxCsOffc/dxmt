@@ -84,6 +84,7 @@ enum class ShaderVisibleDescriptorType {
   UAVBuffer,
   SRVTexelBuffer,
   SRVBuffer,
+  SRVAccelerationStructure,
 };
 
 struct SRVTextureCPUStorage {

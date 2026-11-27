@@ -16,6 +16,11 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "d3d12_debug_stats.hpp"
+#include "d3d12_debug_pso.hpp"
+#include "d3d12_pix.hpp"
+#include "d3d12_live.hpp"
+#include <cstring>
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
@@ -41,15 +46,48 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   WMT::Reference<WMT::CommandQueue> queue_;
   WMT::Reference<WMT::Fence> fence_;
+  WMT::Reference<WMT::MTL4CommandQueue> sparse_queue_;
+  WMT::Reference<WMT::SharedEvent> sparse_sync_event_;
+  uint64_t sparse_sync_value_ = 0;
+  uint64_t pending_sparse_wait_value_ = 0;
+  bool needs_m3_to_m4_sync_ = false;
+  bool sparse_texture_mapped_ = false;
+  bool sparse_buffer_after_texture_ = false;
 
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
 
+  struct CpuTimestampResolve {
+    WMT::CounterSampleBuffer samples;
+    uint32_t start, count;
+    uint64_t *dst;
+    uint32_t dst_stride; /* in uint64_t */
+  };
+  struct CpuFenceSignal {
+    Rc<Fence> fence;
+    uint64_t value;
+  };
   struct InflightCommandBuffer {
     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
     HANDLE semaphore{};
+    uint64_t cpu_signal_value = 0; // signal timestamp_event_ from the CPU once completed
+    PresentStatistics *present_stats = nullptr;
+    /* timestamp resolves into readback memory, done on the CPU once this command buffer has completed, and fence
+     * signals that must not be seen before them (signalled from the CPU right after) */
+    std::vector<CpuTimestampResolve> cpu_resolves;
+    std::vector<CpuFenceSignal> cpu_fence_signals;
   };
+  /* sequence number of the latest command buffer with CPU timestamp resolves */
+  std::atomic<uint64_t> cpu_resolve_seq_{0};
+
+  /* Timestamp queries: Metal only guarantees counter samples are resolvable once the sampling command buffer has
+     completed, so a resolve of samples taken in a still running command buffer waits on this event, which the
+     waiting thread signals after completion. */
+  WMT::Reference<WMT::SharedEvent> timestamp_event_;
+  uint64_t timestamp_event_value_ = 0;
+  std::atomic_uint64_t completed_cmdbuf_seq_ = 0;
+  WMT::Reference<WMT::Buffer> timestamp_dummy_buffer_;
 
   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
   dxmt::thread inflight_cmdbuf_wait_thread_;
@@ -71,7 +109,36 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled)
         inflight.cmdbuf.waitUntilCompleted();
       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
-        ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+      {
+        std::string what = inflight.cmdbuf.error().description().getUTF8String();
+        ERR("Device error: ", what);
+        /* like a TDR on Windows: the device is removed and the application is told why */
+        device_->SetDeviceRemoved(what.find("Timeout") != std::string::npos      ? DXGI_ERROR_DEVICE_HUNG
+                                  : what.find("Fault") != std::string::npos      ? DXGI_ERROR_DEVICE_RESET
+                                                                                 : DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+      }
+
+      completed_cmdbuf_seq_.store(internal_seq, std::memory_order_release);
+      completed_cmdbuf_seq_.notify_all();
+      device_->RecordCompletedCmdBufSeq(internal_seq);
+      if (device_->GetRTRegistry().HasAnyAS())
+        device_->GetRTRegistry().DrainRetired(internal_seq);
+      for (auto &r : inflight.cpu_resolves) {
+        /* one sample per resolve: ranged resolves drop samples on M-series */
+        for (uint32_t i = 0; i < r.count; i++)
+          r.samples.resolveCounterRange(r.start + i, 1, r.dst + uint64_t(i) * r.dst_stride, sizeof(uint64_t));
+      }
+      for (auto &f : inflight.cpu_fence_signals)
+        f.fence->signal(f.value);
+      if (inflight.cpu_signal_value)
+        timestamp_event_.signalValue(inflight.cpu_signal_value);
+
+      if (inflight.present_stats) {
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        inflight.present_stats->last_qpc.store(qpc.QuadPart, std::memory_order_relaxed);
+        inflight.present_stats->completed.fetch_add(1, std::memory_order_release);
+      }
 
       if (inflight.semaphore)
         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
@@ -89,30 +156,90 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     MTLD3D12CommandQueueImpl *queue;
     std::lock_guard<dxmt::mutex> lock;
     uint64_t seq;
-    InflightCommandBuffer &inflight;
+    InflightCommandBuffer *inflight;
     WMT::Reference<WMT::Object> pool;
 
     CommittingScope(MTLD3D12CommandQueueImpl *queue) :
         queue(queue),
         lock(queue->mutex_commit_),
-        seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
-        inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
+        seq(0),
+        inflight(nullptr),
         pool(WMT::MakeAutoreleasePool()) {
-      inflight.cmdbuf = queue->queue_.commandBuffer();
+      Begin();
+      if (queue->pending_sparse_wait_value_ != 0) {
+        inflight->cmdbuf.encodeWaitForEvent(queue->sparse_sync_event_, queue->pending_sparse_wait_value_);
+        queue->pending_sparse_wait_value_ = 0;
+      }
     };
 
-    ~CommittingScope() {
-      inflight.cmdbuf.commit();
+    void
+    Begin() {
+      while (queue->inflight_cmdbuf_count_.load(std::memory_order_acquire) >= kCommandQueueSize)
+        queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+      seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      inflight->cmdbuf = queue->queue_.commandBuffer();
+      /* the innermost queue PIX event (or the latest marker) names the command buffer */
+      const std::string &qlabel = !queue->queue_events_.empty() ? queue->queue_events_.back() : queue->queue_marker_;
+      if (!qlabel.empty())
+        MTLCommandEncoder_setLabel(inflight->cmdbuf.handle,
+                                   WMT::String::string(qlabel.c_str(), WMTUTF8StringEncoding).handle);
+    }
+
+    void
+    Commit() {
+      queue->device_->CommitResidencyIfDirty(false);
+      queue->device_->RecordSubmittedCmdBufSeq(seq);
+      inflight->cmdbuf.commit();
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
       queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /* Commit what has been encoded so far and continue in a new command buffer that starts only after the previous
+       one has completed (signalled from the CPU by the waiting thread). */
+    void
+    SplitAfterCompletion() {
+      uint64_t value = ++queue->timestamp_event_value_;
+      inflight->cpu_signal_value = value;
+      Commit();
+      Begin();
+      inflight->cmdbuf.encodeWaitForEvent(queue->timestamp_event_, value);
+    }
+
+    ~CommittingScope() {
+      Commit();
+      queue->needs_m3_to_m4_sync_ = true;
     }
   };
 
   CommittingScope
   StartCommitting() {
-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
     return CommittingScope(this);
+  }
+
+  void
+  BeginSparseQueueOpsLocked() {
+    device_->CommitResidencyIfDirty();
+    if (needs_m3_to_m4_sync_) {
+      uint64_t seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+      auto &inflight = inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      auto pool = WMT::MakeAutoreleasePool();
+      inflight.cmdbuf = queue_.commandBuffer();
+      inflight.cmdbuf.encodeSignalEvent(sparse_sync_event_, ++sparse_sync_value_);
+      inflight.cmdbuf.commit();
+      inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
+      inflight_cmdbuf_seq_.notify_one();
+      inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+      sparse_queue_.waitForEvent(sparse_sync_event_, sparse_sync_value_);
+      needs_m3_to_m4_sync_ = false;
+    }
+  }
+
+  void
+  EndSparseQueueOpsLocked() {
+    sparse_queue_.signalEvent(sparse_sync_event_, ++sparse_sync_value_);
+    pending_sparse_wait_value_ = sparse_sync_value_;
   }
 
 public:
@@ -140,6 +267,19 @@ public:
     queue_.addResidencySet(device_->GetGlobalResidencySet());
 
     fence_ = metal_device.newFence();
+    sparse_sync_event_ = metal_device.newSharedEvent();
+    timestamp_event_ = metal_device.newSharedEvent();
+    {
+      WMTBufferInfo info{};
+      info.length = 256;
+      info.options = WMTResourceStorageModePrivate;
+      timestamp_dummy_buffer_ = metal_device.newBuffer(info);
+    }
+    if (metal_device.supportsPlacementSparse()) {
+      sparse_queue_ = metal_device.newMTL4CommandQueue();
+      if (sparse_queue_)
+        sparse_queue_.addResidencySet(device_->GetGlobalResidencySet());
+    }
 
     return S_OK;
   }
@@ -186,7 +326,211 @@ public:
       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
       D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    IMPLEMENT_ME
+    if (!resource || !region_count || !range_count)
+      return;
+
+    auto *res = static_cast<MTLD3D12Resource *>(resource);
+    if (!res->is_reserved || !res->sparse_info || res->is_sparse_fallback || !sparse_queue_)
+      return;
+
+    const SparseTilingInfo *sparse = res->sparse_info.get();
+    if (!sparse->total_tile_count)
+      return;
+
+    auto *memory_heap = static_cast<MTLD3D12Heap *>(heap);
+    UINT64 heap_tile_limit = memory_heap ? (memory_heap->GetDesc().SizeInBytes / kD3D12TileSize) : 0;
+
+    D3D12_TILED_RESOURCE_COORDINATE region_coord{};
+    if (region_start_coordinates)
+      region_coord = region_start_coordinates[0];
+
+    D3D12_TILE_REGION_SIZE region_size{};
+    if (region_sizes) {
+      region_size = region_sizes[0];
+    } else {
+      region_size.NumTiles = region_start_coordinates ? 1u : sparse->total_tile_count;
+      region_size.UseBox = FALSE;
+    }
+
+    D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
+    UINT range_size = ~0u;
+    UINT range_offset = 0;
+
+    struct PendingBind {
+      UINT tile_index;
+      bool is_unmap;
+      UINT heap_tile_offset;
+    };
+
+    std::vector<UINT> bound_tiles(sparse->total_tile_count, kInvalidTileIndex);
+    std::vector<PendingBind> binds;
+    binds.reserve(std::min<UINT>(sparse->total_tile_count, 1024u));
+
+    UINT region_tile = 0, region_idx = 0, range_tile = 0, range_idx = 0;
+    while (region_idx < region_count && range_idx < range_count) {
+      if (range_tile == 0) {
+        if (range_flags)
+          range_flag = range_flags[range_idx];
+        if (range_tile_counts)
+          range_size = range_tile_counts[range_idx];
+        if (heap_range_offsets)
+          range_offset = heap_range_offsets[range_idx];
+      }
+
+      if (region_tile == 0) {
+        if (region_start_coordinates)
+          region_coord = region_start_coordinates[region_idx];
+        if (region_sizes)
+          region_size = region_sizes[region_idx];
+      }
+
+      if (range_size == 0) {
+        range_idx++;
+        range_tile = 0;
+        continue;
+      }
+      if (region_size.NumTiles == 0) {
+        region_idx++;
+        region_tile = 0;
+        continue;
+      }
+
+      if (!(range_flag & D3D12_TILE_RANGE_FLAG_SKIP)) {
+        UINT tile_index = sparse->getTileIndexFromRegion(region_coord, region_size, region_tile);
+        if (tile_index != kInvalidTileIndex) {
+          bool is_unmap = (range_flag & D3D12_TILE_RANGE_FLAG_NULL) != 0 || !memory_heap;
+          UINT heap_tile = 0;
+          if (!is_unmap) {
+            heap_tile = (range_flag & D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE) ? range_offset
+                                                                                : (range_offset + range_tile);
+            if (heap_tile >= heap_tile_limit) {
+              ERR("UpdateTileMappings: heap tile offset ", heap_tile, " out of bounds (limit ", heap_tile_limit, ")");
+              return;
+            }
+          }
+
+          if (bound_tiles[tile_index] == kInvalidTileIndex) {
+            bound_tiles[tile_index] = static_cast<UINT>(binds.size());
+            binds.push_back({tile_index, is_unmap, heap_tile});
+          } else {
+            binds[bound_tiles[tile_index]] = {tile_index, is_unmap, heap_tile};
+          }
+        } else {
+          WARN("UpdateTileMappings: tile out of bounds subresource=", region_coord.Subresource,
+               " (", region_coord.X, ",", region_coord.Y, ",", region_coord.Z, ") tile=", region_tile);
+        }
+      }
+
+      if (++range_tile == range_size) {
+        range_idx++;
+        range_tile = 0;
+      }
+      if (++region_tile == region_size.NumTiles) {
+        region_idx++;
+        region_tile = 0;
+      }
+    }
+
+    if (binds.empty())
+      return;
+
+    WARN_ONCE("UpdateTileMappings: called is_buffer=", sparse->is_buffer);
+    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+    while (inflight_cmdbuf_count_.load(std::memory_order_acquire) >= kCommandQueueSize)
+      inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+    BeginSparseQueueOpsLocked();
+
+    if (sparse->is_buffer) {
+      sparse_buffer_after_texture_ |= sparse_texture_mapped_;
+      auto mtl_buf = res->buffer->current()->buffer();
+      std::vector<WMTUpdateSparseBufferMappingOp> ops;
+      ops.reserve(binds.size());
+      bool batch_unmap = binds[0].is_unmap;
+
+      auto flush = [&](bool unmap_batch) {
+        if (ops.empty())
+          return;
+        sparse_queue_.updateBufferMappings(
+            mtl_buf, unmap_batch ? WMT::Heap{} : memory_heap->heap, ops.data(), static_cast<uint32_t>(ops.size())
+        );
+        ops.clear();
+      };
+
+      for (const auto &b : binds) {
+        if (b.is_unmap != batch_unmap) {
+          flush(batch_unmap);
+          batch_unmap = b.is_unmap;
+        }
+        uint64_t buf_tile = sparse->tiles[b.tile_index].buffer_tile_index;
+        if (!ops.empty()) {
+          auto &prev = ops.back();
+          if (prev.buffer_tile_offset + prev.tile_count == buf_tile &&
+              (b.is_unmap || prev.heap_offset + prev.tile_count == b.heap_tile_offset)) {
+            prev.tile_count++;
+            continue;
+          }
+        }
+        WMTUpdateSparseBufferMappingOp op{};
+        op.mode = b.is_unmap ? WMTSparseTextureMappingModeUnmap : WMTSparseTextureMappingModeMap;
+        op.buffer_tile_offset = buf_tile;
+        op.tile_count = 1;
+        op.heap_offset = b.is_unmap ? 0 : b.heap_tile_offset;
+        ops.push_back(op);
+      }
+      flush(batch_unmap);
+    } else {
+      if (sparse_buffer_after_texture_) {
+        sparse_queue_.signalEvent(sparse_sync_event_, ++sparse_sync_value_);
+        sparse_queue_.waitForEvent(sparse_sync_event_, sparse_sync_value_);
+        sparse_buffer_after_texture_ = false;
+      }
+      sparse_texture_mapped_ = true;
+
+      auto mtl_tex = res->texture->current()->texture();
+      std::vector<WMTUpdateSparseTextureMappingOp> ops;
+      ops.reserve(binds.size());
+      bool batch_unmap = binds[0].is_unmap;
+
+      auto flush = [&](bool unmap_batch) {
+        if (ops.empty())
+          return;
+        sparse_queue_.updateTextureMappings(
+            mtl_tex, unmap_batch ? WMT::Heap{} : memory_heap->heap, ops.data(), static_cast<uint32_t>(ops.size())
+        );
+        ops.clear();
+      };
+
+      for (const auto &b : binds) {
+        if (b.is_unmap != batch_unmap) {
+          flush(batch_unmap);
+          batch_unmap = b.is_unmap;
+        }
+        const auto &td = sparse->tiles[b.tile_index];
+        uint64_t ox = td.tile_x;
+        uint64_t oy = td.is_mtl_tail ? 0 : td.tile_y;
+        uint64_t oz = td.is_mtl_tail ? 0 : td.tile_z;
+        if (!ops.empty()) {
+          auto &prev = ops.back();
+          if (prev.level == td.mtl_level && prev.slice == td.array_slice && prev.origin.y == oy &&
+              prev.origin.z == oz && prev.origin.x + prev.size.width == ox &&
+              (b.is_unmap || prev.heap_offset + prev.size.width == b.heap_tile_offset)) {
+            prev.size.width++;
+            continue;
+          }
+        }
+        WMTUpdateSparseTextureMappingOp op{};
+        op.mode = b.is_unmap ? WMTSparseTextureMappingModeUnmap : WMTSparseTextureMappingModeMap;
+        op.level = td.mtl_level;
+        op.slice = td.array_slice;
+        op.origin = {ox, oy, oz};
+        op.size = {1, 1, 1};
+        op.heap_offset = b.is_unmap ? 0 : b.heap_tile_offset;
+        ops.push_back(op);
+      }
+      flush(batch_unmap);
+    }
+
+    EndSparseQueueOpsLocked();
   };
 
   void STDMETHODCALLTYPE CopyTileMappings(
@@ -194,22 +538,108 @@ public:
       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    IMPLEMENT_ME
+    if (!dst_resource || !src_resource || !dst_region_start_coordinate || !src_region_start_coordinate ||
+        !region_size || !region_size->NumTiles)
+      return;
+
+    auto *dst_res = static_cast<MTLD3D12Resource *>(dst_resource);
+    auto *src_res = static_cast<MTLD3D12Resource *>(src_resource);
+    if (!dst_res->is_reserved || !src_res->is_reserved || !dst_res->sparse_info || !src_res->sparse_info ||
+        dst_res->is_sparse_fallback || src_res->is_sparse_fallback || !sparse_queue_)
+      return;
+
+    const SparseTilingInfo *dst_sparse = dst_res->sparse_info.get();
+    const SparseTilingInfo *src_sparse = src_res->sparse_info.get();
+    if (dst_sparse->is_buffer != src_sparse->is_buffer)
+      return;
+
+    WARN_ONCE("CopyTileMappings: called");
+    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+    while (inflight_cmdbuf_count_.load(std::memory_order_acquire) >= kCommandQueueSize)
+      inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+    BeginSparseQueueOpsLocked();
+
+    if (dst_sparse->is_buffer) {
+      sparse_buffer_after_texture_ |= sparse_texture_mapped_;
+      std::vector<WMTCopySparseBufferMappingOp> ops;
+      ops.reserve(region_size->NumTiles);
+      for (UINT i = 0; i < region_size->NumTiles; i++) {
+        UINT src_idx = src_sparse->getTileIndexFromRegion(*src_region_start_coordinate, *region_size, i);
+        UINT dst_idx = dst_sparse->getTileIndexFromRegion(*dst_region_start_coordinate, *region_size, i);
+        if (src_idx == kInvalidTileIndex || dst_idx == kInvalidTileIndex)
+          continue;
+        uint64_t src_tile = src_sparse->tiles[src_idx].buffer_tile_index;
+        uint64_t dst_tile = dst_sparse->tiles[dst_idx].buffer_tile_index;
+        if (!ops.empty()) {
+          auto &prev = ops.back();
+          if (prev.src_tile_offset + prev.tile_count == src_tile &&
+              prev.dst_tile_offset + prev.tile_count == dst_tile) {
+            prev.tile_count++;
+            continue;
+          }
+        }
+        ops.push_back({src_tile, 1, dst_tile});
+      }
+      if (!ops.empty()) {
+        sparse_queue_.copyBufferMappings(
+            src_res->buffer->current()->buffer(), dst_res->buffer->current()->buffer(), ops.data(),
+            static_cast<uint32_t>(ops.size())
+        );
+      }
+    } else {
+      if (sparse_buffer_after_texture_) {
+        sparse_queue_.signalEvent(sparse_sync_event_, ++sparse_sync_value_);
+        sparse_queue_.waitForEvent(sparse_sync_event_, sparse_sync_value_);
+        sparse_buffer_after_texture_ = false;
+      }
+      sparse_texture_mapped_ = true;
+
+      std::vector<WMTCopySparseTextureMappingOp> ops;
+      ops.reserve(region_size->NumTiles);
+      for (UINT i = 0; i < region_size->NumTiles; i++) {
+        UINT src_idx = src_sparse->getTileIndexFromRegion(*src_region_start_coordinate, *region_size, i);
+        UINT dst_idx = dst_sparse->getTileIndexFromRegion(*dst_region_start_coordinate, *region_size, i);
+        if (src_idx == kInvalidTileIndex || dst_idx == kInvalidTileIndex)
+          continue;
+        const auto &s_td = src_sparse->tiles[src_idx];
+        const auto &d_td = dst_sparse->tiles[dst_idx];
+        if (s_td.is_mtl_tail != d_td.is_mtl_tail) {
+          WARN("CopyTileMappings: mismatched tail/non-tail tile copy skipped");
+          continue;
+        }
+        WMTCopySparseTextureMappingOp op{};
+        op.src_origin = {s_td.tile_x, s_td.is_mtl_tail ? 0u : s_td.tile_y, s_td.is_mtl_tail ? 0u : s_td.tile_z};
+        op.src_size = {1, 1, 1};
+        op.src_level = s_td.mtl_level;
+        op.src_slice = s_td.array_slice;
+        op.dst_level = d_td.mtl_level;
+        op.dst_slice = d_td.array_slice;
+        op.dst_origin = {d_td.tile_x, d_td.is_mtl_tail ? 0u : d_td.tile_y, d_td.is_mtl_tail ? 0u : d_td.tile_z};
+        ops.push_back(op);
+      }
+      if (!ops.empty()) {
+        sparse_queue_.copyTextureMappings(
+            src_res->texture->current()->texture(), dst_res->texture->current()->texture(), ops.data(),
+            static_cast<uint32_t>(ops.size())
+        );
+      }
+    }
+
+    EndSparseQueueOpsLocked();
   };
 
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
     auto scope = StartCommitting();
-    auto &cmdbuf = scope.inflight.cmdbuf;
-    for (unsigned i = 0; i < Count; i++) {
-      auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
-      EncoderData *current = pCommandList->entry;
-      while (current) {
-        switch (current->type) {
-        case EncoderType::Null:
-          break;
-        case EncoderType::Clear: {
-          auto data = static_cast<ClearEncoderData *>(current);
+    WMT::CommandBuffer cmdbuf = scope.inflight->cmdbuf; // re-read after SplitAfterCompletion()
+    /* Encoder labels (the application's PIX events, DXMT pass names) cost a string and a call per pass: only while
+       live.txt has label_passes 1 (perf-capture.sh sets it) or with DXMT_PASS_LABELS=1 */
+    static bool labels_env = env::getEnvVar("DXMT_PASS_LABELS") == "1";
+    bool pass_labels = labels_env || LiveConfig::get().value("label_passes", 0.0f) != 0.0f;
+    /* DXMT_MERGE_CLEARS=0: every clear in a pass of its own */
+    static bool merge_clears = env::getEnvVar("DXMT_MERGE_CLEARS") != "0";
+    std::vector<ClearEncoderData *> pending_clears;
+    auto encode_clear = [&](ClearEncoderData *data) {
           {
             WMTRenderPassInfo info;
             WMT::InitializeRenderPassInfo(info);
@@ -239,11 +669,43 @@ public:
             }
             info.render_target_array_length = data->array_length;
             auto encoder = cmdbuf.renderCommandEncoder(info);
-            encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+            if (pass_labels)
+              encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
             encoder.waitForFence(fence_, WMTRenderStageFragment);
             encoder.updateFence(fence_, WMTRenderStageFragment);
             encoder.endEncoding();
           }
+    };
+    auto flush_pending_clears = [&]() {
+      for (auto *c : pending_clears)
+        encode_clear(c);
+      pending_clears.clear();
+    };
+    for (unsigned i = 0; i < Count; i++) {
+      auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
+      EncoderData *current = pCommandList->entry;
+      dbgstats::exec_lists++;
+      while (current) {
+        dbgstats::encoders++;
+        if (!pending_clears.empty() && current->type != EncoderType::Clear && current->type != EncoderType::Render &&
+            current->type != EncoderType::Null)
+          flush_pending_clears();
+        switch (current->type) {
+        case EncoderType::Null:
+          break;
+        case EncoderType::Clear: {
+          auto data = static_cast<ClearEncoderData *>(current);
+          /* a clear right before a render pass (other clears and empty passes between) becomes that pass's load
+             action when it clears one of its attachments: no pass of its own, no store and reload of the texture */
+          EncoderData *next = current->next;
+          while (next && next->type == EncoderType::Null)
+            next = next->next;
+          if (merge_clears && next && (next->type == EncoderType::Clear || next->type == EncoderType::Render)) {
+            pending_clears.push_back(data);
+            break;
+          }
+          flush_pending_clears();
+          encode_clear(data);
           break;
         }
         case EncoderType::Render: {
@@ -294,8 +756,70 @@ public:
             render_pass_info.render_target_array_length = data->render_target_array_length;
             render_pass_info.render_target_width = data->render_target_width;
             render_pass_info.render_target_height = data->render_target_height;
+            if (data->visibility_buffer) {
+              render_pass_info.visibility_buffer = data->visibility_buffer;
+            }
           }
-          auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+          if (!pending_clears.empty()) {
+            for (auto *c : pending_clears) {
+              bool merged = false;
+              bool same_size = c->width == data->render_target_width && c->height == data->render_target_height &&
+                               c->array_length == data->render_target_array_length;
+              auto tex = c->attachment.texture().handle;
+              if (same_size && !c->clear_dsv) {
+                for (auto &color_info : render_pass_info.colors) {
+                  if (color_info.texture == tex && color_info.level == 0 && color_info.slice == 0 &&
+                      color_info.depth_plane == c->depth_plane) {
+                    color_info.load_action = WMTLoadActionClear;
+                    color_info.clear_color = c->color;
+                    merged = true;
+                    break;
+                  }
+                }
+              } else if (same_size) {
+                bool depth_ok = !(c->clear_dsv & 1) ||
+                                (render_pass_info.depth.texture == tex && render_pass_info.depth.level == 0 &&
+                                 render_pass_info.depth.slice == 0);
+                bool stencil_ok = !(c->clear_dsv & 2) ||
+                                  (render_pass_info.stencil.texture == tex && render_pass_info.stencil.level == 0 &&
+                                   render_pass_info.stencil.slice == 0);
+                if (depth_ok && stencil_ok) {
+                  if (c->clear_dsv & 1) {
+                    render_pass_info.depth.load_action = WMTLoadActionClear;
+                    render_pass_info.depth.clear_depth = c->depth_stencil.first;
+                  }
+                  if (c->clear_dsv & 2) {
+                    render_pass_info.stencil.load_action = WMTLoadActionClear;
+                    render_pass_info.stencil.clear_stencil = c->depth_stencil.second;
+                  }
+                  merged = true;
+                }
+              }
+              if (!merged)
+                encode_clear(c); /* before this pass, which may read it */
+              else
+                dbgstats::merged_clears++;
+            }
+            pending_clears.clear();
+          }
+          WMT::RenderCommandEncoder encoder;
+          if (data->end_timestamp_heap) {
+            WMTSampleBufferAttachmentInfo attachment{};
+            attachment.sample_buffer = data->end_timestamp_heap->TimestampSamples;
+            attachment.start_of_encoder_sample_index = ~0ull;
+            attachment.end_of_encoder_sample_index = data->end_timestamp_index;
+            encoder = cmdbuf.renderCommandEncoderWithSampleBuffers(
+                render_pass_info, data->sample_positions, data->num_sample_positions, &attachment, 1
+            );
+            data->end_timestamp_heap->LastSampleSeq.store(scope.seq, std::memory_order_relaxed);
+            dbgstats::timestamp_samples++;
+          } else {
+            encoder =
+                cmdbuf.renderCommandEncoder(render_pass_info, data->sample_positions, data->num_sample_positions);
+          }
+          if (data->label)
+            if (pass_labels)
+              encoder.setLabel(WMT::String::string(data->label, WMTUTF8StringEncoding));
           encoder.waitForFence(fence_, WMTRenderStageVertex);
           encoder.encodeCommands(&data->cmd_head);
           encoder.updateFence(fence_, WMTRenderStageFragment);
@@ -304,7 +828,21 @@ public:
         }
         case EncoderType::Blit: {
           auto data = static_cast<BlitEncoderData *>(current);
-          auto encoder = cmdbuf.blitCommandEncoder();
+          WMT::BlitCommandEncoder encoder;
+          if (data->end_timestamp_heap) {
+            WMTSampleBufferAttachmentInfo attachment{};
+            attachment.sample_buffer = data->end_timestamp_heap->TimestampSamples;
+            attachment.start_of_encoder_sample_index = ~0ull;
+            attachment.end_of_encoder_sample_index = data->end_timestamp_index;
+            encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1);
+            data->end_timestamp_heap->LastSampleSeq.store(scope.seq, std::memory_order_relaxed);
+            dbgstats::timestamp_samples++;
+          } else {
+            encoder = cmdbuf.blitCommandEncoder();
+          }
+          if (data->label)
+            if (pass_labels)
+              encoder.setLabel(WMT::String::string(data->label, WMTUTF8StringEncoding));
           encoder.waitForFence(fence_);
           encoder.encodeCommands(&data->cmd_head);
           encoder.updateFence(fence_);
@@ -313,7 +851,22 @@ public:
         }
         case EncoderType::Compute: {
           auto data = static_cast<ComputeEncoderData *>(current);
-          auto encoder = cmdbuf.computeCommandEncoder(false);
+          WMT::ComputeCommandEncoder encoder;
+          if (data->end_timestamp_heap) {
+            WMTSampleBufferAttachmentInfo attachment{};
+            attachment.sample_buffer = data->end_timestamp_heap->TimestampSamples;
+            attachment.start_of_encoder_sample_index = ~0ull;
+            attachment.end_of_encoder_sample_index = data->end_timestamp_index;
+            encoder = cmdbuf.computeCommandEncoderWithSampleBuffers(&attachment, 1, true);
+            data->end_timestamp_heap->LastSampleSeq.store(scope.seq, std::memory_order_relaxed);
+            dbgstats::timestamp_samples++;
+          } else {
+            /* concurrent: dispatches are ordered by the memory barriers that D3D12 barriers become */
+            encoder = cmdbuf.computeCommandEncoder(true);
+          }
+          if (data->label)
+            if (pass_labels)
+              encoder.setLabel(WMT::String::string(data->label, WMTUTF8StringEncoding));
           encoder.waitForFence(fence_);
           encoder.encodeCommands(&data->cmd_head);
           encoder.updateFence(fence_);
@@ -325,58 +878,276 @@ public:
 
           WMTRenderPassInfo info;
           WMT::InitializeRenderPassInfo(info);
-          info.colors[0].texture = data->src.texture();
-          info.colors[0].load_action = WMTLoadActionLoad;
-          info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-          info.colors[0].resolve_texture = data->dst.texture();
+          if (data->depth) {
+            info.depth.texture = data->src.texture();
+            info.depth.load_action = WMTLoadActionLoad;
+            info.depth.store_action = WMTStoreActionStoreAndMultisampleResolve;
+            info.colors[0].resolve_texture = data->dst.texture(); // depth resolve target, see winemetal
+          } else {
+            info.colors[0].texture = data->src.texture();
+            info.colors[0].load_action = WMTLoadActionLoad;
+            info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+            info.colors[0].resolve_texture = data->dst.texture();
+          }
 
           auto encoder = cmdbuf.renderCommandEncoder(info);
           encoder.waitForFence(fence_, WMTRenderStageFragment);
-          encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+          if (pass_labels)
+            encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
           encoder.updateFence(fence_, WMTRenderStageFragment);
           encoder.endEncoding();
 
           break;
         }
+        case EncoderType::AccelerationStructure: {
+          auto data = static_cast<AccelerationStructureEncoderData *>(current);
+          auto encoder = cmdbuf.accelerationStructureCommandEncoder();
+          if (data->label)
+            if (pass_labels)
+              encoder.setLabel(WMT::String::string(data->label, WMTUTF8StringEncoding));
+          encoder.waitForFence(fence_);
+          encoder.encodeCommands(&data->cmd_head);
+          encoder.updateFence(fence_);
+          encoder.endEncoding();
+          break;
+        }
+        case EncoderType::SampleTimestamp: {
+          auto data = static_cast<SampleTimestampEncoderData *>(current);
+          WMTSampleBufferAttachmentInfo attachment{};
+          attachment.sample_buffer = data->heap->TimestampSamples;
+          attachment.start_of_encoder_sample_index = ~0ull; /* MTLCounterDontSample */
+          attachment.end_of_encoder_sample_index = data->index;
+          auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1);
+          if (pass_labels)
+            encoder.setLabel(WMT::String::string("SampleTimestamp", WMTUTF8StringEncoding));
+          encoder.waitForFence(fence_);
+          /* sample buffer attachments are ignored on an empty blit encoder */
+          struct wmtcmd_blit_fillbuffer fill;
+          fill.next.set(nullptr);
+          fill.type = WMTBlitCommandFillBuffer;
+          fill.buffer = timestamp_dummy_buffer_;
+          fill.offset = 0;
+          fill.length = 4;
+          fill.value = 0;
+          MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
+          encoder.updateFence(fence_);
+          encoder.endEncoding();
+          data->heap->LastSampleSeq.store(scope.seq, std::memory_order_relaxed);
+          dbgstats::timestamp_samples++;
+          break;
+        }
+        case EncoderType::ResolveTimestamps: {
+          auto data = static_cast<ResolveTimestampsEncoderData *>(current);
+          if (data->cpu_dst) {
+            /* readback destination: resolved on the CPU when this command buffer completes, no GPU wait */
+            scope.inflight->cpu_resolves.push_back(
+                {WMT::CounterSampleBuffer{data->heap->TimestampSamples.handle}, data->start, data->count, data->cpu_dst, 1}
+            );
+            cpu_resolve_seq_.store(scope.seq, std::memory_order_release);
+            dbgstats::timestamp_resolves++;
+            break;
+          }
+          /* GPU-only destination: the samples are resolved on the CPU into the heap's shared staging buffer (now if
+           * they have completed, else by the completion thread before the GPU continues), then copied on the GPU */
+          constexpr uint32_t kStride = MTLD3D12QueryHeap::kTimestampResolveStride / sizeof(uint64_t);
+          CpuTimestampResolve job{
+              WMT::CounterSampleBuffer{data->heap->TimestampSamples.handle}, data->start, data->count,
+              data->heap->TimestampResolvedCpu + uint64_t(data->start) * kStride, kStride
+          };
+          if (data->heap->LastSampleSeq.load(std::memory_order_relaxed) >
+              completed_cmdbuf_seq_.load(std::memory_order_acquire)) {
+            scope.inflight->cpu_resolves.push_back(job);
+            scope.SplitAfterCompletion();
+            cmdbuf = scope.inflight->cmdbuf;
+            dbgstats::timestamp_splits++;
+          } else {
+            for (uint32_t i = 0; i < job.count; i++)
+              job.samples.resolveCounterRange(job.start + i, 1, job.dst + uint64_t(i) * kStride, sizeof(uint64_t));
+          }
+          auto encoder = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            encoder.setLabel(WMT::String::string("ResolveTimestamps", WMTUTF8StringEncoding));
+          encoder.waitForFence(fence_);
+          small_vector<wmtcmd_blit_copy_from_buffer_to_buffer, 16> copies(data->count);
+          for (uint32_t i = 0; i < data->count; i++) {
+            auto &c = copies[i];
+            c.type = WMTBlitCommandCopyFromBufferToBuffer;
+            c.next.set(i + 1 < data->count ? (void *)&copies[i + 1] : nullptr);
+            c.src = data->heap->TimestampResolved;
+            c.src_offset = uint64_t(data->start + i) * MTLD3D12QueryHeap::kTimestampResolveStride;
+            c.dst = data->dst_buffer;
+            c.dst_offset = data->dst_offset + uint64_t(i) * sizeof(uint64_t);
+            c.copy_length = sizeof(uint64_t);
+          }
+          MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)copies.data());
+          encoder.updateFence(fence_);
+          encoder.endEncoding();
+          break;
+        }
+        case EncoderType::FrameInterpolate: {
+          auto data = static_cast<FrameInterpolateEncoderData *>(current);
+          auto begin = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            begin.setLabel(WMT::String::string("BeginFrameInterpolation", WMTUTF8StringEncoding));
+          begin.waitForFence(fence_);
+          begin.updateFence(data->fence);
+          begin.endEncoding();
+          auto props = data->props;
+          props.color = data->color.texture();
+          props.prev_color = data->prev_color.handle;
+          props.depth = data->depth.texture();
+          props.motion = data->fixed_motion ? data->fixed_motion.handle : data->motion.texture();
+          props.output = data->output.texture();
+          props.ui = data->ui.texture();
+          props.fence = data->fence;
+          cmdbuf.encodeFrameInterpolation(data->interpolator, props);
+          auto end = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            end.setLabel(WMT::String::string("EndFrameInterpolation", WMTUTF8StringEncoding));
+          end.waitForFence(data->fence);
+          if (data->prev_color && data->color_width && data->color_height) {
+            struct wmtcmd_blit_copy_from_texture_to_texture cp{};
+            cp.next.set(nullptr);
+            cp.type = WMTBlitCommandCopyFromTextureToTexture;
+            cp.src = data->color.texture();
+            cp.src_level = 0;
+            cp.src_slice = 0;
+            cp.src_origin = {0, 0, 0};
+            cp.src_size = {data->color_width, data->color_height, 1};
+            cp.dst = data->prev_color;
+            cp.dst_level = 0;
+            cp.dst_slice = 0;
+            cp.dst_origin = {0, 0, 0};
+            MTLBlitCommandEncoder_encodeCommands(end, (const struct wmtcmd_base *)&cp);
+          }
+          end.updateFence(fence_);
+          end.endEncoding();
+          break;
+        }
+        case EncoderType::TemporalDenoisedUpscale: {
+          auto data = static_cast<TemporalDenoisedUpscaleEncoderData *>(current);
+          auto begin = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            begin.setLabel(WMT::String::string("BeginDenoisedScaler", WMTUTF8StringEncoding));
+          begin.waitForFence(fence_);
+          begin.updateFence(data->fence);
+          begin.endEncoding();
+          auto props = data->props;
+          props.color = data->color.texture();
+          props.output = data->output.texture();
+          props.depth = data->depth.texture();
+          props.motion = data->motion.texture();
+          props.exposure = data->exposure.texture();
+          props.diffuse_albedo = data->diffuse_albedo.texture();
+          props.specular_albedo = data->specular_albedo.texture();
+          props.normal = data->normal.texture();
+          props.roughness = data->roughness.texture();
+          props.specular_hit_distance = data->specular_hit_distance.texture();
+          props.reactive_mask = data->reactive_mask.texture();
+          props.fence = data->fence;
+          cmdbuf.encodeTemporalDenoisedScale(data->scaler, props);
+          auto end = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            end.setLabel(WMT::String::string("EndDenoisedScaler", WMTUTF8StringEncoding));
+          end.waitForFence(data->fence);
+          end.updateFence(fence_);
+          end.endEncoding();
+          break;
+        }
+        case EncoderType::TemporalUpscale: {
+          auto data = static_cast<TemporalUpscaleEncoderData *>(current);
+          auto begin = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            begin.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+          begin.waitForFence(fence_);
+          begin.updateFence(data->scaler->fence());
+          begin.endEncoding();
+          cmdbuf.encodeTemporalScale(
+              data->scaler->scaler(), data->input.texture(), data->output.texture(), data->depth.texture(),
+              data->motion.texture(), data->exposure.texture(), data->scaler->fence(), data->props
+          );
+          auto end = cmdbuf.blitCommandEncoder();
+          if (pass_labels)
+            end.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+          end.waitForFence(data->scaler->fence());
+          end.updateFence(fence_);
+          end.endEncoding();
+          break;
+        }
         }
         current = current->next;
       }
+      flush_pending_clears();
     }
   };
 
-  void STDMETHODCALLTYPE SetMarker(UINT metadata, const void *data, UINT size) {};
+  /* queue-level PIX events label the command buffers submitted inside them */
+  void STDMETHODCALLTYPE SetMarker(UINT metadata, const void *data, UINT size) {
+    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+    queue_marker_ = DecodePixEventName(metadata, data, size);
+  };
 
-  void STDMETHODCALLTYPE BeginEvent(UINT metadata, const void *data, UINT size) {};
+  void STDMETHODCALLTYPE BeginEvent(UINT metadata, const void *data, UINT size) {
+    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+    queue_events_.push_back(DecodePixEventName(metadata, data, size));
+  };
 
-  void STDMETHODCALLTYPE EndEvent() {};
+  void STDMETHODCALLTYPE EndEvent() {
+    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+    if (!queue_events_.empty())
+      queue_events_.pop_back();
+  };
+
+  std::vector<std::string> queue_events_;
+  std::string queue_marker_;
 
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
+    if (device_->DeviceRemovedReason() != S_OK)
+      return DXGI_ERROR_DEVICE_REMOVED;
     auto scope = StartCommitting();
-    auto &cmdbuf = scope.inflight.cmdbuf;
-    static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
+    auto &cmdbuf = scope.inflight->cmdbuf;
+    auto &fence = static_cast<MTLD3D12Fence *>(pFence)->fence;
+    if (cpu_resolve_seq_.load(std::memory_order_acquire) > completed_cmdbuf_seq_.load(std::memory_order_acquire)) {
+      /* timestamps resolved on the CPU for earlier work are written by the completion thread, which handles
+       * command buffers in order: signal from there, after them */
+      scope.inflight->cpu_fence_signals.push_back({fence, Value});
+      return S_OK;
+    }
+    fence->signal(cmdbuf, Value);
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   Wait(ID3D12Fence *pFence, UINT64 Value) {
     auto scope = StartCommitting();
-    auto &cmdbuf = scope.inflight.cmdbuf;
+    auto &cmdbuf = scope.inflight->cmdbuf;
     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   GetTimestampFrequency(UINT64 *pFrequency) {
-    // FIXME: stub
-    if (pFrequency)
-      *pFrequency = 1;
+    if (!pFrequency)
+      return E_INVALIDARG;
+    /* Metal timestamp counters on Apple silicon are nanoseconds (mach absolute time) */
+    *pFrequency = 1000000000ULL;
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   GetClockCalibration(UINT64 *gpu_timestamp, UINT64 *cpu_timestamp) {
-    return E_NOTIMPL;
+    /* GPU clock from Metal; the QPC value is the midpoint of the interval enclosing the Metal sample */
+    LARGE_INTEGER before{}, after{};
+    uint64_t metal_cpu = 0, metal_gpu = 0;
+    QueryPerformanceCounter(&before);
+    device_->GetMTLDevice().sampleTimestamps(&metal_cpu, &metal_gpu);
+    QueryPerformanceCounter(&after);
+    if (gpu_timestamp)
+      *gpu_timestamp = metal_gpu;
+    if (cpu_timestamp)
+      *cpu_timestamp = static_cast<UINT64>(before.QuadPart + (after.QuadPart - before.QuadPart) / 2);
+    return S_OK;
   };
 
   D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE
@@ -393,10 +1164,32 @@ public:
     return dxmt::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
   }
 
+  void
+  WaitUntilGPUIdle() override {
+    uint64_t target = 0;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+      uint64_t next_seq = inflight_cmdbuf_seq_.load(std::memory_order_acquire);
+      target = next_seq > 1 ? next_seq - 1 : 0;
+    }
+    if (!target)
+      return;
+    for (;;) {
+      uint64_t cur = completed_cmdbuf_seq_.load(std::memory_order_acquire);
+      if (cur >= target)
+        break;
+      completed_cmdbuf_seq_.wait(cur, std::memory_order_acquire);
+    }
+  }
+
   HRESULT
-  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
+  Present(
+      Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
+      PresentStatistics *stats
+  ) {
+    device_->CommitResidencyIfDirty(true);
     auto scope = StartCommitting();
-    auto &cmdbuf = scope.inflight.cmdbuf;
+    auto &cmdbuf = scope.inflight->cmdbuf;
 
     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
     auto &view = g->texture->view(g->texture->fullView);
@@ -412,7 +1205,31 @@ public:
       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
     else
       cmdbuf.presentDrawable(drawable);
-    scope.inflight.semaphore = hLantecyWaitable;
+    scope.inflight->semaphore = hLantecyWaitable;
+    scope.inflight->present_stats = stats;
+
+    if (DebugPsoFilter::get().enabled()) {
+      static uint64_t last_tick = GetTickCount64(), frames = 0;
+      static int64_t last[12] = {};
+      frames++;
+      uint64_t now = GetTickCount64();
+      if (now - last_tick >= 5000) {
+        using namespace dbgstats;
+        int64_t cur[12] = {encoders.load(), exec_lists.load(), draws.load(), icbs.load(), native_indirect.load(),
+                           pso_variants.load(), residency_commits.load(), timestamp_samples.load(),
+                           timestamp_resolves.load(), timestamp_splits.load(), 0, 0};
+        double f = double(frames);
+        WARN("stats: fps=", f * 1000.0 / double(now - last_tick), " per-frame encoders=", (cur[0] - last[0]) / f,
+             " lists=", (cur[1] - last[1]) / f, " draws=", (cur[2] - last[2]) / f, " icbs=", (cur[3] - last[3]) / f,
+             " native_ind=", (cur[4] - last[4]) / f, " | variants_total=", cur[5], " residency_live=",
+             residency_live.load(), " res_commits/s=", (cur[6] - last[6]) * 1000.0 / double(now - last_tick),
+             " metal_alloc_MB=", device_->GetMTLDevice().currentAllocatedSize() >> 20, " | ts samples=",
+             (cur[7] - last[7]) / f, " resolves=", (cur[8] - last[8]) / f, " splits=", (cur[9] - last[9]) / f);
+        memcpy(last, cur, sizeof(last));
+        last_tick = now;
+        frames = 0;
+      }
+    }
 
     return S_OK;
   }

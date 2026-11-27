@@ -14,4 +14,12 @@ void linkSamplePos(llvm::Module &M);
 
 void linkTessellation(llvm::Module &M);
 
+void linkConservative(llvm::Module &M);
+
+void linkRayQuery(llvm::Module &M);
+
+void linkRTRuntime(llvm::Module &M);
+
+void linkSparseTexel(llvm::Module &M);
+
 } // namespace dxmt

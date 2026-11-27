@@ -16,8 +16,8 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_.getProps(layer_props_);
   layer_props_.device = device;
   layer_props_.opaque = true;
-  layer_props_.display_sync_enabled = false;
-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+  layer_props_.display_sync_enabled = true;
+  layer_props_.framebuffer_only = true;
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 
   WMTTextureInfo texture_info;
@@ -43,7 +43,10 @@ Presenter::changeLayerProperties(
   source_format_ = format;
   should_invalidated |= sample_count_ != sample_count;
   sample_count_ = sample_count;
-  layer_props_.pixel_format = Forget_sRGB(format);
+  WMTPixelFormat layer_format = Forget_sRGB(format);
+  if (layer_format == WMTPixelFormatRGB10A2Unorm)
+    layer_format = WMTPixelFormatBGR10A2Unorm;
+  layer_props_.pixel_format = layer_format;
   layer_props_.drawable_height = height;
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;
@@ -61,6 +64,15 @@ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
   if (should_invalidated)
     pso_valid.clear();
   return should_invalidated;
+}
+
+bool
+Presenter::changeDisplaySync(bool enabled) {
+  if (layer_props_.display_sync_enabled == enabled)
+    return false;
+  layer_props_.display_sync_enabled = enabled;
+  pso_valid.clear();
+  return true;
 }
 
 void

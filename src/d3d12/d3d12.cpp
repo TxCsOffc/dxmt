@@ -34,6 +34,7 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
   Com<IDXGIFactory> dxgi_factory = nullptr;
   Com<IMTLDXGIAdapter> dxgi_adapter_mtl = nullptr;
 
+  WARN("D3D12CreateDevice: minimum feature level ", std::hex, uint32_t(MinimumFeatureLevel), std::dec, ppDevice ? "" : " (probe)");
   if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0)
     return E_INVALIDARG;
 
@@ -72,9 +73,48 @@ D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug) {
   return E_NOINTERFACE;
 }
 
+/* DRED settings: games enable device-removed breadcrumbs and page fault data
+ * before creating the device. There is nothing to record here, so the settings
+ * are accepted and ignored (vkd3d-proton does the same). */
+class DredSettings final : public ID3D12DeviceRemovedExtendedDataSettings1 {
+public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12DeviceRemovedExtendedDataSettings) ||
+        riid == __uuidof(ID3D12DeviceRemovedExtendedDataSettings1)) {
+      *ppv = this;
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+  ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  void STDMETHODCALLTYPE SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT e) override {
+    dxmt::GetDredEnablement().auto_breadcrumbs = e;
+  }
+  void STDMETHODCALLTYPE SetPageFaultEnablement(D3D12_DRED_ENABLEMENT e) override {
+    dxmt::GetDredEnablement().page_fault = e;
+  }
+  void STDMETHODCALLTYPE SetWatsonDumpEnablement(D3D12_DRED_ENABLEMENT e) override {
+    dxmt::GetDredEnablement().watson_dump = e;
+  }
+  void STDMETHODCALLTYPE SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT e) override {
+    dxmt::GetDredEnablement().breadcrumb_context = e;
+  }
+};
+
+static DredSettings dred_settings;
+
 extern "C" HRESULT WINAPI
 D3D12GetDebugInterface(REFIID iid, void **debug) {
+  if (iid == __uuidof(ID3D12DeviceRemovedExtendedDataSettings) ||
+      iid == __uuidof(ID3D12DeviceRemovedExtendedDataSettings1)) {
+    if (!debug) return S_FALSE;
+    return dred_settings.QueryInterface(iid, debug);
+  }
   WARN("D3D12GetDebugInterface: Unknown interface query ", dxmt::str::format(iid));
+  if (debug) *debug = nullptr;
   return E_NOINTERFACE;
 }
 

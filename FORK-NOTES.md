@@ -1,0 +1,64 @@
+# DXMT fork: Direct3D 12 with ray tracing, DLSS → MetalFX, frame generation and HDR
+
+Fork of [3Shain/dxmt](https://github.com/3Shain/dxmt) focused on its Direct3D 12 frontend. Tested with
+Forza Horizon 6 on an Apple M5 Max (Wine 11.18 arm64 + FEX, Highball).
+
+## What it adds
+
+- **DXR ray tracing (tier 1.1):** state objects and DispatchRays (also through ExecuteIndirect), inline RayQuery,
+  acceleration structures on Metal hardware ray tracing. The shaders are DXIL libraries converted to AIR by airconv;
+  the traversal runs in Metal intersection queries.
+- **DLSS / DLAA → MetalFX temporal upscaler** and **DLSS Ray Reconstruction → MetalFX temporal denoised scaler**
+  (`nvngx.dll`, `nvapi64.dll`).
+- **DLSS frame generation (Streamline DLSS-G) → MetalFX frame interpolation**, with HUD-less colour plus UI, and a
+  disocclusion fix for the player car (`fg_fix`).
+- **HDR** swap chains.
+- Correctness fixes found in Forza Horizon 6: bindless ranges mixing depth and colour textures (red/pink water and
+  foliage), DLSS jitter sign, depth bias, array lengths, and more.
+
+## Performance work (same GPU, dxmtbench, 1728x1117)
+
+| | before | after | vkd3d-proton + KosmicKrisp |
+|---|---|---|---|
+| frame | 6.43 ms | 4.50 ms | 6.65 ms |
+| GI rays (any hit alpha test) | 4.65 ms | 2.98 ms | 4.97 ms |
+| shadow cascades | 0.94 ms | 0.80 ms | 0.86 ms |
+| gbuffer (4 MRT) | 0.51 ms | 0.40 ms | 0.44 ms |
+
+- **Exact-width varyings:** the vertex shader writes only the components the pixel shader reads (airconv
+  `SM50_SHADER_VARYING_LINK`); falls back to 4-component varyings if Metal does not link the pair.
+- **Lossless texture compression:** `PixelFormatView` only where a view of another format can happen.
+- **Ray tracing:** ray generation shaders linked privately into a per-pipeline launcher kernel; any hit shaders
+  called directly; per-candidate hit record cache; 750 → 370 bytes of stack per ray thread.
+- **Clears folded into the next render pass** (load action clear), pooled indirect command buffers, no redundant
+  pipeline state sets, encoder labels only while profiling.
+
+## Switches (environment variables)
+
+| variable | effect |
+|---|---|
+| `DXMT_EXACT_VARYINGS=0` | 4-component varyings everywhere |
+| `DXMT_TEX_COMPRESS=0` | `PixelFormatView` on every texture |
+| `DXMT_RT_DIRECT_RAYGEN=0` | ray generation through the function table |
+| `DXMT_RT_DIRECT_CALLS=0` / `all` | no direct shader calls / every non-recursive shader called directly |
+| `DXMT_MERGE_CLEARS=0` | every clear in a render pass of its own |
+| `DXMT_PASS_LABELS=1` | Metal encoder labels (application PIX events, shader hashes) |
+| `DXMT_AIR_DUMP=C:\dir\` | save the AIR of every compiled shader |
+
+Live settings are read from `C:\highball\live.txt` (frame generation fix, DLSS jitter sign, pass labels).
+
+## Building
+
+The D3D12 headers in the `include/native/directx` submodule need a regenerated `d3d12.h`:
+
+```
+git -C include/native/directx apply ../../../patches/mingw-directx-headers-d3d12.patch
+```
+
+Then build as upstream DXMT (meson, cross file for arm64ec).
+
+## Known issues
+
+- Frame generation shows artifacts when the base frame rate is low (e.g. 4K with DLSS Balanced): MetalFX struggles
+  with very large motion between frames. It looks much cleaner at about 40+ rendered frames per second.
+- Experimental: tested mostly with one game.

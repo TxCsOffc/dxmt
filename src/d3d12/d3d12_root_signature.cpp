@@ -452,8 +452,40 @@ public:
       EncodedStaticSamplers = static_samplers_encoded_.data();
     }
 
+    for (unsigned i = 0; i < desc.NumParameters; i++) {
+      auto &parameter = desc.pParameters[i];
+      DebugParam dp{};
+      dp.type = (uint8_t)parameter.ParameterType;
+      dp.visibility = (uint8_t)parameter.ShaderVisibility;
+      if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+        uint32_t running = 0;
+        for (unsigned j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
+          auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
+          uint32_t offset = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                                ? running
+                                : range.OffsetInDescriptorsFromTableStart;
+          dp.ranges.push_back({(uint8_t)range.RangeType, range.BaseShaderRegister, range.RegisterSpace,
+                               range.NumDescriptors, offset});
+          running = range.NumDescriptors == ~0u ? offset : offset + range.NumDescriptors;
+        }
+      } else if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+        dp.register_ = parameter.Constants.ShaderRegister;
+        dp.space = parameter.Constants.RegisterSpace;
+      } else {
+        dp.register_ = parameter.Descriptor.ShaderRegister;
+        dp.space = parameter.Descriptor.RegisterSpace;
+      }
+      DebugParams.push_back(std::move(dp));
+    }
+
     auto [offsets, total_qwords] = CalculateRootSignatureQwordOffsets(desc);
     qword_offsets_ = offsets;
+    DirectResourceHeapQwordOffset = ~0u;
+    DirectSamplerHeapQwordOffset = ~0u;
+    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
+      DirectResourceHeapQwordOffset = total_qwords++;
+    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
+      DirectSamplerHeapQwordOffset = total_qwords++;
     UploadQwords = total_qwords;
     ParameterSlots = qword_offsets_.size();
     SlotQwordOffsets = qword_offsets_.data();

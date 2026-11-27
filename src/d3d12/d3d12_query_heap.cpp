@@ -27,7 +27,52 @@ public:
 
   HRESULT
   Initialize(const D3D12_QUERY_HEAP_DESC *pDesc) {
+    if (!pDesc || !pDesc->Count)
+      return E_INVALIDARG;
+    Type = pDesc->Type;
+    Count = pDesc->Count;
+    if (Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP || Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP) {
+      /* Metal timestamp counters sampled at encoder boundaries. Shared storage: resolved on the CPU by the queue's
+       * completion thread once the sampling command buffer has finished (no GPU-side resolve, no GPU wait). */
+      auto mtl_device = device_->GetMTLDevice();
+      TimestampSamples = mtl_device.newCounterSampleBuffer(std::min(Count, 32768u), true);
+      if (!TimestampSamples) {
+        ERR("CreateQueryHeap: failed to create a timestamp counter sample buffer of ", Count);
+        return E_OUTOFMEMORY;
+      }
+      WMTBufferInfo info{};
+      info.length = uint64_t(Count) * kTimestampResolveStride;
+      info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+      TimestampResolved = mtl_device.newBuffer(info);
+      if (!TimestampResolved)
+        return E_OUTOFMEMORY;
+      TimestampResolvedCpu = reinterpret_cast<uint64_t *>(info.memory.get());
+      WARN_ONCE("CreateQueryHeap: timestamp queries backed by Metal counter samples");
+    } else if (Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION) {
+      WMTBufferInfo info{};
+      info.length = std::max<uint64_t>(uint64_t(Count) * sizeof(uint64_t), 256ull);
+      info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+      OcclusionResults = device_->GetMTLDevice().newBuffer(info);
+      if (!OcclusionResults)
+        return E_OUTOFMEMORY;
+      device_->RegisterResidency(OcclusionResults);
+    } else if (Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS) {
+      WMTBufferInfo info{};
+      info.length = std::max<uint64_t>(uint64_t(Count) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS), 256ull);
+      info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+      PipelineStats = device_->GetMTLDevice().newBuffer(info);
+      if (!PipelineStats)
+        return E_OUTOFMEMORY;
+      device_->RegisterResidency(PipelineStats);
+    }
     return S_OK;
+  }
+
+  ~MTLD3D12QueryHeapImpl() {
+    if (OcclusionResults)
+      device_->UnregisterResidency(OcclusionResults);
+    if (PipelineStats)
+      device_->UnregisterResidency(PipelineStats);
   }
 
   HRESULT

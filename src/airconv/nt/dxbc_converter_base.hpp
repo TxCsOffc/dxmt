@@ -51,6 +51,8 @@ struct TextureResourceHandle {
   llvm::Value *Metadata;
   Swizzle Swizzle;
   bool GlobalCoherent;
+  llvm::Value *FallbackPointer = nullptr;
+  llvm::Value *FallbackFormat = nullptr;
 };
 
 struct BufferResourceHandle {
@@ -460,7 +462,7 @@ public:
 
   llvm::Value *
   DecodeTextureArrayLength(llvm::Value *Metadata) {
-    return ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy());
+    return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Metadata, 32uLL), air.getIntTy()), ir.getInt32(0x7fffffff));
   }
 
   llvm::Value *

@@ -36,7 +36,8 @@ using UAVTextureGPUStorage = SRVTextureGPUStorage;
 struct UAVTexelBufferGPUStorage {
   uint64_t resource_id;
   uint64_t metadata;
-  uint64_t padding[2];
+  uint64_t fallback_pointer;
+  uint64_t fallback_format;
 };
 
 using SRVTexelBufferGPUStorage = UAVTexelBufferGPUStorage;
@@ -230,9 +231,16 @@ public:
         auto &buffer_view = UAVBuffer->view_(View);
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
+        /* Always provide buffer GPU VA so typed UAV atomics execute as device buffer atomics;
+         * fallback_format stays non-zero only for sparse/unsupported-texture views. */
+        gpu_storage.UAVTexelBuffer.fallback_pointer = UAVBuffer->current()->gpuAddress();
+        gpu_storage.UAVTexelBuffer.fallback_format =
+            (buffer_view.gpu_resource_id == 0) ? (uint64_t)UAVBuffer->pixelFormat(View) : 0;
       } else {
         gpu_storage.UAVTexelBuffer.resource_id = 0;
         gpu_storage.UAVTexelBuffer.metadata = 0;
+        gpu_storage.UAVTexelBuffer.fallback_pointer = 0;
+        gpu_storage.UAVTexelBuffer.fallback_format = 0;
       }
     }
     return S_OK;
@@ -273,11 +281,20 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (Buffer) {
         auto &buffer_view = Buffer->view_(View);
-        gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
+        gpu_storage.SRVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
+        gpu_storage.SRVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
+        if (buffer_view.gpu_resource_id == 0) {
+          gpu_storage.SRVTexelBuffer.fallback_pointer = Buffer->current()->gpuAddress();
+          gpu_storage.SRVTexelBuffer.fallback_format = (uint64_t)Buffer->pixelFormat(View);
+        } else {
+          gpu_storage.SRVTexelBuffer.fallback_pointer = 0;
+          gpu_storage.SRVTexelBuffer.fallback_format = 0;
+        }
       } else {
-        gpu_storage.UAVTexelBuffer.resource_id = 0;
-        gpu_storage.UAVTexelBuffer.metadata = 0;
+        gpu_storage.SRVTexelBuffer.resource_id = 0;
+        gpu_storage.SRVTexelBuffer.metadata = 0;
+        gpu_storage.SRVTexelBuffer.fallback_pointer = 0;
+        gpu_storage.SRVTexelBuffer.fallback_format = 0;
       }
     }
     return S_OK;
@@ -309,14 +326,33 @@ public:
       return E_INVALIDARG;
     if (!pDesc)
       return E_INVALIDARG;
-    /**
-     * TODO: support null descriptor properly (respect different view dimensions)
-     */
+    if (pDesc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+      auto &cpu_storage = descriptors_[Index];
+      cpu_storage.type = ShaderVisibleDescriptorType::SRVAccelerationStructure;
+      cpu_storage.SRVBuffer.buffer = nullptr;
+      cpu_storage.SRVBuffer.slice = {};
+      if (mapped_argument_buffer_) {
+        auto &gpu_storage = mapped_argument_buffer_[Index];
+        gpu_storage.SRVBuffer.pointer = pDesc->RaytracingAccelerationStructure.Location;
+        gpu_storage.SRVBuffer.metadata = 0;
+        gpu_storage.SRVBuffer.counter_pointer = 0;
+        gpu_storage.SRVBuffer.padding = 0;
+      }
+      return S_OK;
+    }
+    /* null SRV: a zero texture of the view's Metal type, so reads return 0 as D3D12 requires */
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::Null;
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
+      if (pDesc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER || pDesc->Format != DXGI_FORMAT_UNKNOWN) {
+        if (uint64_t id = device_->NullViewResourceID(false, pDesc->ViewDimension, pDesc->Format)) {
+          /* texture: {resource id, array length 1 | min LOD 0}; texel buffer: {resource id, 0 elements} */
+          gpu_storage.SRVTexture.resource_id = id;
+          gpu_storage.SRVTexture.metadata = pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER ? 0 : TextureMetadata(1, 0.0f);
+        }
+      }
     }
     return S_OK;
   }
@@ -327,14 +363,18 @@ public:
       return E_INVALIDARG;
     if (!pDesc)
       return E_INVALIDARG;
-    /**
-     * TODO: support null descriptor properly (respect different view dimensions)
-     */
+    /* null UAV: a zero texture of the view's Metal type (a separate set from the null SRVs: writes land there) */
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::Null;
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
+      if (pDesc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER || pDesc->Format != DXGI_FORMAT_UNKNOWN) {
+        if (uint64_t id = device_->NullViewResourceID(true, pDesc->ViewDimension, pDesc->Format)) {
+          gpu_storage.UAVTexture.resource_id = id;
+          gpu_storage.UAVTexture.metadata = pDesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER ? 0 : TextureMetadata(1, 0.0f);
+        }
+      }
     }
     return S_OK;
   }

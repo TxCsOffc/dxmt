@@ -16,7 +16,9 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "d3d12_debug_stats.hpp"
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_debug_pso.hpp"
 #include "com/com_pointer.hpp"
 
 namespace dxmt {
@@ -64,23 +66,44 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
     return E_OUTOFMEMORY;
   gpu_heap_offset_ = 0;
 
-  WMTBufferInfo buffer_info;
-  buffer_info.memory.set(gpu_heap_);
-  buffer_info.length = kGPUHeapSize;
-  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
-  gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
-
   if (!gpu_heap_buffer_) {
-    ERR("CommandAllocator: failed to allocate gpu buffer");
-    return E_FAIL;
+    WMTBufferInfo buffer_info;
+    buffer_info.memory.set(gpu_heap_);
+    buffer_info.length = kGPUHeapSize;
+    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
+    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+
+    if (!gpu_heap_buffer_) {
+      ERR("CommandAllocator: failed to allocate gpu buffer");
+      return E_FAIL;
+    }
+    gpu_heap_buffer_address_ = buffer_info.gpu_address;
+    device_->RegisterResidency(gpu_heap_buffer_);
   }
-  gpu_heap_buffer_address_ = buffer_info.gpu_address;
+
+  if (!visibility_buffer_) {
+    WMTBufferInfo vis_info{};
+    vis_info.length = kMaxVisibilitySlots * sizeof(uint64_t);
+    vis_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+    visibility_buffer_ = device_->GetMTLDevice().newBuffer(vis_info);
+    if (!visibility_buffer_) {
+      ERR("CommandAllocator: failed to allocate visibility buffer");
+      return E_FAIL;
+    }
+    device_->RegisterResidency(visibility_buffer_);
+  }
+  visibility_slot_cursor_ = 0;
 
   encoder_current = nullptr;
   encoder_last = nullptr;
   encoder_count_ = 0;
 
+  /* the GPU is done with the lists of this allocator: their indirect command buffers can be reused */
+  for (auto &e : icb_)
+    if (icb_pool_.size() < 512)
+      icb_pool_.push_back(std::move(e));
   icb_.clear();
+  keep_alive_.clear();
 
   copy_temp_allocator_.free_blocks(copy_temp_version_++);
 
@@ -134,6 +157,19 @@ MTLD3D12CommandAllocatorImpl::Reset() {
       case EncoderType::Resolve:
         reinterpret_cast<ResolveEncoderData *>(next)->~ResolveEncoderData();
         break;
+      case EncoderType::TemporalUpscale:
+        reinterpret_cast<TemporalUpscaleEncoderData *>(next)->~TemporalUpscaleEncoderData();
+        break;
+      case EncoderType::FrameInterpolate:
+        reinterpret_cast<FrameInterpolateEncoderData *>(next)->~FrameInterpolateEncoderData();
+        break;
+      case EncoderType::TemporalDenoisedUpscale:
+        reinterpret_cast<TemporalDenoisedUpscaleEncoderData *>(next)->~TemporalDenoisedUpscaleEncoderData();
+        break;
+      case EncoderType::SampleTimestamp:
+      case EncoderType::ResolveTimestamps:
+      case EncoderType::AccelerationStructure:
+        break;
       }
       next = next->next;
     }
@@ -144,8 +180,47 @@ MTLD3D12CommandAllocatorImpl::Reset() {
     free(ptr);
   spilled_cpu_heap_.clear();
 
+  for (auto &s : spilled_gpu_heaps_) {
+    if (s.buffer)
+      device_->UnregisterResidency(s.buffer);
+    s.buffer = {};
+    free(s.ptr);
+  }
+  spilled_gpu_heaps_.clear();
+
   return Initialize();
 };
+
+WMT::IndirectCommandBuffer
+MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, size_t MaxCount, WMTResourceOptions options) {
+  uint64_t key = uint64_t(info.type) | uint64_t(info.inherit_buffers) << 8 | uint64_t(info.inherit_pso) << 9 |
+                 uint64_t(info.inherit_cull_mode) << 10 | uint64_t(info.inherit_depth_bias) << 11 |
+                 uint64_t(info.inherit_depth_clip_mode) << 12 | uint64_t(info.inherit_depth_stencil_state) << 13 |
+                 uint64_t(info.inherit_front_facing) << 14 | uint64_t(info.inherit_fill_mode) << 15 |
+                 uint64_t(info.support_ray_tracing) << 16 | uint64_t(info.support_dynamic_attribute_stride) << 17 |
+                 uint64_t(info.support_color_attachment_mapping) << 18 | uint64_t(info.max_vertex_buffer_binding) << 20 |
+                 uint64_t(info.max_fragment_buffer_binding) << 26 | uint64_t(info.max_kernel_buffer_binding) << 32 |
+                 uint64_t(info.max_mesh_buffer_binding) << 38 | uint64_t(info.max_object_buffer_binding) << 44 |
+                 uint64_t(info.max_object_threadgroup_memory_binding) << 50 |
+                 uint64_t(info.max_kernel_threadgroup_memory_binding) << 54 | uint64_t(options) << 58;
+  for (size_t i = 0; i < icb_pool_.size(); i++) {
+    if (icb_pool_[i].key != key || icb_pool_[i].max_count != MaxCount)
+      continue;
+    PooledICB e = std::move(icb_pool_[i]);
+    icb_pool_[i] = std::move(icb_pool_.back());
+    icb_pool_.pop_back();
+    info.gpu_resource_id = e.gpu_resource_id;
+    WMT::IndirectCommandBuffer handle = e.icb;
+    icb_.push_back(std::move(e));
+    return handle;
+  }
+  info.padding_bits = 0;
+  info.gpu_resource_id = 0;
+  auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, options);
+  WMT::IndirectCommandBuffer handle = icb;
+  icb_.push_back({key, MaxCount, info.gpu_resource_id, std::move(icb)});
+  return handle;
+}
 
 IndirectComputeCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
@@ -171,7 +246,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   info.max_object_threadgroup_memory_binding = 0;
   info.gpu_resource_id = 0;
 
-  auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, WMTResourceStorageModeShared);
+  auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModeShared);
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
 
@@ -182,6 +257,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   data->tgsize_x = pPSO->threadgroup_size.width;
   data->tgsize_y = pPSO->threadgroup_size.height;
   data->tgsize_z = pPSO->threadgroup_size.depth;
+  data->predication_buffer = 0;
+  data->predication_op = 0;
+  data->predication_pad = 0;
 
   {
     // populated outside
@@ -202,6 +280,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
     cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
     cmd_use_icb.resource = icb;
 
+    /* the resolver reads arguments that earlier dispatches in this pass may have written */
+    auto &cmd_barrier_in = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
+    cmd_barrier_in.type = WMTComputeCommandMemoryBarrier;
+    cmd_barrier_in.scope = WMTBarrierScope(WMTBarrierScopeBuffers | WMTBarrierScopeTextures);
+
     auto &cmd_setpso_res = EncodeComputeCommand<wmtcmd_compute_setpso>();
     cmd_setpso_res.type = WMTComputeCommandSetPSO;
     cmd_setpso_res.pso = pCmdSig->compute_resolver;
@@ -217,6 +300,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
     cmd_dispatch_res.type = WMTComputeCommandDispatch;
     cmd_dispatch_res.size = {1, 1, 1};
 
+    /* the indirect command buffer is read only after the resolver has written it */
+    auto &cmd_barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
+    cmd_barrier.type = WMTComputeCommandMemoryBarrier;
+    cmd_barrier.scope = WMTBarrierScope(WMTBarrierScopeBuffers | WMTBarrierScopeTextures);
+
     auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
     cmd_setpso.type = WMTComputeCommandSetPSO;
     cmd_setpso.pso = pPSO->pso;
@@ -229,14 +317,13 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   cmd.location = 0;
   cmd.length = MaxCount;
 
-  icb_.push_back(std::move(icb));
 
   return data;
 }
 
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
-    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount
+    MTLD3D12CommandSignature *pCmdSig, WMT::RenderPipelineState RestorePSO, size_t MaxCount
 ) {
   WMTIndirectCommandBufferInfo info;
   info.inherit_buffers = !(pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments);
@@ -261,7 +348,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.max_object_threadgroup_memory_binding = 0;
   info.gpu_resource_id = 0;
 
-  auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, WMTResourceStorageModePrivate);
+  auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModePrivate);
+  dbgstats::icbs++;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
 
@@ -282,6 +370,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     data->primitive_type = 0;
     data->index_buffer = 0;
     data->index_buffer_format = {};
+    data->predication_buffer = 0;
+    data->predication_op = 0;
+    data->predication_pad = 0;
   }
 
   {
@@ -313,9 +404,19 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     cmd_draw_res.base_instance = 0;
     cmd_draw_res.instance_count = 1;
 
+    /* the resolver writes the ICB from a vertex function; make those writes visible to the
+     * draws executed from it below */
+    if (DebugPsoFilter::get().flag(DebugPsoFilter::kIcbBarrier)) { /* experiment only: stalls the pass */
+      auto &cmd_barrier = EncodeRenderCommand<wmtcmd_render_memory_barrier>();
+      cmd_barrier.type = WMTRenderCommandMemoryBarrier;
+      cmd_barrier.scope = WMTBarrierScopeBuffers;
+      cmd_barrier.stages_after = WMTRenderStageVertex;
+      cmd_barrier.stages_before = WMTRenderStages(WMTRenderStageVertex | WMTRenderStageFragment);
+    }
+
     auto &cmd_setpso = EncodeRenderCommand<wmtcmd_render_setpso>();
     cmd_setpso.type = WMTRenderCommandSetPSO;
-    cmd_setpso.pso = pPSO->GetRenderPipelineVariant({} /* FIXME: value should not matter here until gs/ts */);
+    cmd_setpso.pso = RestorePSO;
   }
 
   auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();
@@ -324,7 +425,6 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd.location = 0;
   cmd.length = MaxCount;
 
-  icb_.push_back(std::move(icb));
 
   return data;
 }

@@ -35,6 +35,8 @@ public:
 
   bool changeLayerColorSpace(WMTColorSpace colorspace);
 
+  bool changeDisplaySync(bool enabled);
+
   void changeHDRMetadata(const WMTHDRMetadata *metadata);
 
   void changeGammaRamp(const DXMTGammaRamp *gamma_ramp);

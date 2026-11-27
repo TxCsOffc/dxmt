@@ -29,6 +29,10 @@
 #include "air_msad.h"
 #include "air_samplepos.h"
 #include "air_tessellation.h"
+#include "air_conservative.h"
+#include "air_rayquery.h"
+#include "air_rt_runtime.h"
+#include "air_sparse_texel.h"
 
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
@@ -66,6 +70,11 @@ static std::atomic_flag llvm_overwrite = false;
 
 void
 runOptimizationPasses(llvm::Module &M) {
+  if (M.getFunction("dxmt_sparse_texel_load_f32") || M.getFunction("dxmt_sparse_texel_load_u32") ||
+      M.getFunction("dxmt_sparse_texel_load_s32") || M.getFunction("dxmt_sparse_texel_store_f32") ||
+      M.getFunction("dxmt_sparse_texel_store_u32") || M.getFunction("dxmt_sparse_texel_store_s32")) {
+    linkSparseTexel(M);
+  }
 
   if (!llvm_overwrite.test_and_set()) {
     auto Map = cl::getRegisteredOptions();
@@ -198,6 +207,26 @@ linkSamplePos(llvm::Module &M) {
 void
 linkTessellation(llvm::Module &M) {
   linkShader(M, air_tessellation);
+}
+
+void
+linkConservative(llvm::Module &M) {
+  linkShader(M, air_conservative);
+}
+
+void
+linkRayQuery(llvm::Module &M) {
+  linkShader(M, air_rayquery);
+}
+
+void
+linkRTRuntime(llvm::Module &M) {
+  linkShader(M, air_rt_runtime);
+}
+
+void
+linkSparseTexel(llvm::Module &M) {
+  linkShader(M, air_sparse_texel);
 }
 
 } // namespace dxmt

@@ -1,15 +1,24 @@
+#include "util_wine_luid.hpp"
 #include "../d3d11/d3d11_interfaces.hpp"
 #include "../dxgi/dxgi_interfaces.h"
+#include <d3d11.h>
+#include <d3d12.h>
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "nvapi_lite_common.h"
 #include "util_string.hpp"
 #include "winemetal.h"
 #include "wsi_monitor.hpp"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #define __NVAPI_EMPTY_SAL
 #include "nvapi.h"
 #include "nvapi_interface.h"
+#include <mutex>
+#include <unordered_set>
 #include "nvShaderExtnEnums.h"
 #undef __NVAPI_EMPTY_SAL
 
@@ -570,12 +579,66 @@ NvAPI_GPU_GetBusType(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_BUS_TYPE *pBusType
   return NVAPI_NOT_SUPPORTED;
 }
 
+static WMT::Device
+FindMTLDevice(NvPhysicalGpuHandle hPhysicalGpu) {
+  auto registry_id = uint64_t(hPhysicalGpu);
+  auto devices = WMT::CopyAllDevices();
+  auto adapter_count = devices.count();
+  for (unsigned i = 0; i < adapter_count; i++) {
+    if (registry_id == devices.object(i).registryID())
+      return devices.object(i);
+  }
+  return {};
+}
+
 NVAPI_INTERFACE
 NvAPI_GPU_GetMemoryInfo(NvPhysicalGpuHandle hPhysicalGpu, NV_DISPLAY_DRIVER_MEMORY_INFO *pMemoryInfo) {
   if (!hPhysicalGpu || !pMemoryInfo)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NOT_SUPPORTED;
+  auto dev = FindMTLDevice(hPhysicalGpu);
+  if (!dev)
+    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+
+  uint64_t max_ws_bytes = dev.recommendedMaxWorkingSetSize();
+  uint64_t alloc_bytes = dev.currentAllocatedSize();
+  uint64_t total_kb = max_ws_bytes / 1024ULL;
+  uint64_t avail_kb = (alloc_bytes < max_ws_bytes) ? ((max_ws_bytes - alloc_bytes) / 1024ULL) : 0ULL;
+  NvU32 total_u32 = NvU32(std::min<uint64_t>(total_kb, UINT32_MAX));
+  NvU32 avail_u32 = NvU32(std::min<uint64_t>(avail_kb, UINT32_MAX));
+
+  switch (pMemoryInfo->version) {
+  case NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1: {
+    auto *v1 = reinterpret_cast<NV_DISPLAY_DRIVER_MEMORY_INFO_V1 *>(pMemoryInfo);
+    v1->dedicatedVideoMemory = total_u32;
+    v1->availableDedicatedVideoMemory = total_u32;
+    v1->systemVideoMemory = 0;
+    v1->sharedSystemMemory = total_u32;
+    break;
+  }
+  case NV_DISPLAY_DRIVER_MEMORY_INFO_VER_2: {
+    auto *v2 = reinterpret_cast<NV_DISPLAY_DRIVER_MEMORY_INFO_V2 *>(pMemoryInfo);
+    v2->dedicatedVideoMemory = total_u32;
+    v2->availableDedicatedVideoMemory = total_u32;
+    v2->systemVideoMemory = 0;
+    v2->sharedSystemMemory = total_u32;
+    v2->curAvailableDedicatedVideoMemory = avail_u32;
+    break;
+  }
+  case NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3:
+    pMemoryInfo->dedicatedVideoMemory = total_u32;
+    pMemoryInfo->availableDedicatedVideoMemory = total_u32;
+    pMemoryInfo->systemVideoMemory = 0;
+    pMemoryInfo->sharedSystemMemory = total_u32;
+    pMemoryInfo->curAvailableDedicatedVideoMemory = avail_u32;
+    pMemoryInfo->dedicatedVideoMemoryEvictionsSize = 0;
+    pMemoryInfo->dedicatedVideoMemoryEvictionCount = 0;
+    break;
+  default:
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  }
+
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
@@ -583,7 +646,28 @@ NvAPI_GPU_GetMemoryInfoEx(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_MEMORY_INFO_E
   if (!hPhysicalGpu || !pMemoryInfo)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NOT_SUPPORTED;
+  auto dev = FindMTLDevice(hPhysicalGpu);
+  if (!dev)
+    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+
+  if (pMemoryInfo->version != NV_GPU_MEMORY_INFO_EX_VER_1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+
+  uint64_t max_ws_bytes = dev.recommendedMaxWorkingSetSize();
+  uint64_t alloc_bytes = dev.currentAllocatedSize();
+  uint64_t cur_avail_bytes = (alloc_bytes < max_ws_bytes) ? (max_ws_bytes - alloc_bytes) : 0ULL;
+
+  pMemoryInfo->dedicatedVideoMemory = max_ws_bytes;
+  pMemoryInfo->availableDedicatedVideoMemory = max_ws_bytes;
+  pMemoryInfo->systemVideoMemory = 0;
+  pMemoryInfo->sharedSystemMemory = max_ws_bytes;
+  pMemoryInfo->curAvailableDedicatedVideoMemory = cur_avail_bytes;
+  pMemoryInfo->dedicatedVideoMemoryEvictionsSize = 0;
+  pMemoryInfo->dedicatedVideoMemoryEvictionCount = 0;
+  pMemoryInfo->dedicatedVideoMemoryPromotionsSize = 0;
+  pMemoryInfo->dedicatedVideoMemoryPromotionCount = 0;
+
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
@@ -606,22 +690,149 @@ NvAPI_DISP_GetGDIPrimaryDisplayId(NvU32 *displayId) {
   return NVAPI_OK;
 }
 
+namespace {
+
+inline uint64_t
+QpcNowUs() {
+  static uint64_t freq = []() {
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart > 0 ? uint64_t(f.QuadPart) : 1000000ULL;
+  }();
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  uint64_t q = uint64_t(now.QuadPart);
+  uint64_t sec = q / freq;
+  uint64_t rem = q % freq;
+  return sec * 1000000ULL + (rem * 1000000ULL) / freq;
+}
+
+inline void *
+CanonicalDeviceKey(IUnknown *obj) {
+  if (!obj)
+    return nullptr;
+  Com<IUnknown> canonical;
+  if (SUCCEEDED(obj->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&canonical))) && canonical)
+    return canonical.ptr();
+  return obj;
+}
+
+inline void *
+DeviceKeyFromQueue(ID3D12CommandQueue *queue) {
+  if (!queue)
+    return nullptr;
+  Com<ID3D12Device> dev;
+  if (SUCCEEDED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void **>(&dev))) && dev)
+    return CanonicalDeviceKey(dev.ptr());
+  return CanonicalDeviceKey(queue);
+}
+
+struct ReflexDeviceState {
+  bool low_latency_mode = false;
+  bool low_latency_boost = false;
+  uint32_t minimum_interval_us = 0;
+  bool use_markers_to_optimize = false;
+  bool use_game_sleep = false;
+  bool reflex_sync_enabled = false;
+  uint32_t vblank_interval_us = 0;
+  int32_t time_in_queue_us = 0;
+  uint32_t time_in_queue_target_us = 0;
+  uint64_t last_sleep_us = 0;
+  uint64_t last_gpu_end_us = 0;
+  std::unordered_map<void *, NV_OUT_OF_BAND_CQ_TYPE> oob_queues;
+  std::array<NV_LATENCY_RESULT_PARAMS::FrameReport, 64> frames{};
+  uint64_t latest_frame_id = 0;
+  uint32_t valid_frames = 0;
+};
+
+struct ReflexTracker {
+  std::mutex mutex;
+  std::unordered_map<void *, ReflexDeviceState> devices;
+
+  ReflexDeviceState &
+  GetOrCreateLocked(void *key) {
+    return devices[key];
+  }
+
+  void
+  RecordMarkerLocked(ReflexDeviceState &st, uint64_t frame_id, NV_LATENCY_MARKER_TYPE marker, uint64_t now_us) {
+    auto &slot = st.frames[frame_id % 64];
+    if (slot.frameID != frame_id || st.valid_frames == 0) {
+      slot = {};
+      slot.frameID = frame_id;
+      if (frame_id > st.latest_frame_id)
+        st.latest_frame_id = frame_id;
+      if (st.valid_frames < 64)
+        st.valid_frames++;
+    }
+    switch (marker) {
+    case INPUT_SAMPLE:
+      slot.inputSampleTime = now_us;
+      break;
+    case SIMULATION_START:
+      slot.simStartTime = now_us;
+      break;
+    case SIMULATION_END:
+      slot.simEndTime = now_us;
+      break;
+    case RENDERSUBMIT_START:
+    case OUT_OF_BAND_RENDERSUBMIT_START:
+      slot.renderSubmitStartTime = now_us;
+      slot.driverStartTime = now_us;
+      break;
+    case RENDERSUBMIT_END:
+    case OUT_OF_BAND_RENDERSUBMIT_END:
+      slot.renderSubmitEndTime = now_us;
+      slot.driverEndTime = now_us;
+      break;
+    case PRESENT_START:
+    case OUT_OF_BAND_PRESENT_START:
+      slot.presentStartTime = now_us;
+      slot.osRenderQueueStartTime = now_us;
+      slot.gpuRenderStartTime = slot.renderSubmitStartTime ? slot.renderSubmitStartTime : now_us;
+      break;
+    case PRESENT_END:
+    case OUT_OF_BAND_PRESENT_END:
+      slot.presentEndTime = now_us;
+      slot.osRenderQueueEndTime = now_us;
+      slot.gpuRenderEndTime = now_us;
+      if (slot.gpuRenderStartTime && now_us >= slot.gpuRenderStartTime)
+        slot.gpuActiveRenderTimeUs = NvU32(std::min<uint64_t>(now_us - slot.gpuRenderStartTime, UINT32_MAX));
+      if (st.last_gpu_end_us && now_us >= st.last_gpu_end_us)
+        slot.gpuFrameTimeUs = NvU32(std::min<uint64_t>(now_us - st.last_gpu_end_us, UINT32_MAX));
+      st.last_gpu_end_us = now_us;
+      break;
+    case TRIGGER_FLASH:
+    case PC_LATENCY_PING:
+      break;
+    }
+  }
+};
+
+ReflexTracker &
+GetReflexTracker() {
+  static ReflexTracker tracker;
+  return tracker;
+}
+
+} // namespace
+
 NVAPI_INTERFACE
 NvAPI_D3D_GetSleepStatus(IUnknown *pDev, NV_GET_SLEEP_STATUS_PARAMS *pGetSleepStatusParams) {
   if (!pDev || !pGetSleepStatusParams)
     return NVAPI_INVALID_ARGUMENT;
 
-  switch (pGetSleepStatusParams->version) {
-  case NV_GET_SLEEP_STATUS_PARAMS_VER1:
-    pGetSleepStatusParams->bLowLatencyMode = false;
-    pGetSleepStatusParams->bFsVrr = false;
-    pGetSleepStatusParams->bCplVsyncOn = false;
-    pGetSleepStatusParams->sleepIntervalUs = 0;
-    pGetSleepStatusParams->bUseGameSleep = false;
-    break;
-  default:
+  if (pGetSleepStatusParams->version != NV_GET_SLEEP_STATUS_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
+
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  const auto &st = tracker.GetOrCreateLocked(CanonicalDeviceKey(pDev));
+  pGetSleepStatusParams->bLowLatencyMode = st.low_latency_mode;
+  pGetSleepStatusParams->bFsVrr = false;
+  pGetSleepStatusParams->bCplVsyncOn = false;
+  pGetSleepStatusParams->sleepIntervalUs = st.minimum_interval_us;
+  pGetSleepStatusParams->bUseGameSleep = st.use_game_sleep;
 
   return NVAPI_OK;
 }
@@ -631,12 +842,16 @@ NvAPI_D3D_SetSleepMode(IUnknown *pDev, NV_SET_SLEEP_MODE_PARAMS *pSetSleepModePa
   if (!pDev || !pSetSleepModeParams)
     return NVAPI_INVALID_ARGUMENT;
 
-  switch (pSetSleepModeParams->version) {
-  case NV_SET_SLEEP_MODE_PARAMS_VER1:
-    break;
-  default:
+  if (pSetSleepModeParams->version != NV_SET_SLEEP_MODE_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
+
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  auto &st = tracker.GetOrCreateLocked(CanonicalDeviceKey(pDev));
+  st.low_latency_mode = pSetSleepModeParams->bLowLatencyMode != 0;
+  st.low_latency_boost = pSetSleepModeParams->bLowLatencyBoost != 0;
+  st.minimum_interval_us = pSetSleepModeParams->minimumIntervalUs;
+  st.use_markers_to_optimize = pSetSleepModeParams->bUseMarkersToOptimize != 0;
 
   return NVAPI_OK;
 }
@@ -646,12 +861,14 @@ NvAPI_D3D_SetLatencyMarker(IUnknown *pDev, NV_LATENCY_MARKER_PARAMS *pSetLatency
   if (!pDev || !pSetLatencyMarkerParams)
     return NVAPI_INVALID_ARGUMENT;
 
-  switch (pSetLatencyMarkerParams->version) {
-  case NV_LATENCY_MARKER_PARAMS_VER1:
-    break;
-  default:
+  if (pSetLatencyMarkerParams->version != NV_LATENCY_MARKER_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
+
+  uint64_t now_us = QpcNowUs();
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  auto &st = tracker.GetOrCreateLocked(CanonicalDeviceKey(pDev));
+  tracker.RecordMarkerLocked(st, pSetLatencyMarkerParams->frameID, pSetLatencyMarkerParams->markerType, now_us);
 
   return NVAPI_OK;
 }
@@ -661,6 +878,123 @@ NvAPI_D3D_Sleep(IUnknown *pDev) {
   if (!pDev)
     return NVAPI_INVALID_ARGUMENT;
 
+  void *key = CanonicalDeviceKey(pDev);
+  uint32_t min_interval_us = 0;
+  bool sync_enabled = false;
+  uint32_t vblank_us = 0;
+  int32_t time_in_queue_us = 0;
+  uint32_t target_in_queue_us = 0;
+  uint64_t last_sleep_us = 0;
+
+  auto &tracker = GetReflexTracker();
+  {
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    auto &st = tracker.GetOrCreateLocked(key);
+    st.use_game_sleep = true;
+    min_interval_us = st.minimum_interval_us;
+    sync_enabled = st.reflex_sync_enabled;
+    vblank_us = st.vblank_interval_us;
+    time_in_queue_us = st.time_in_queue_us;
+    target_in_queue_us = st.time_in_queue_target_us;
+    last_sleep_us = st.last_sleep_us;
+  }
+
+  uint64_t now_us = QpcNowUs();
+  uint64_t target_us = now_us;
+  if (min_interval_us > 0 && last_sleep_us > 0)
+    target_us = std::max(target_us, last_sleep_us + uint64_t(min_interval_us));
+  if (sync_enabled && time_in_queue_us > int32_t(target_in_queue_us)) {
+    int64_t excess = int64_t(time_in_queue_us) - int64_t(target_in_queue_us);
+    int64_t max_delay = vblank_us ? int64_t(vblank_us) : 16667LL;
+    uint64_t adj_us = uint64_t(std::clamp<int64_t>(excess, 0, max_delay));
+    target_us = std::max(target_us, now_us + adj_us);
+  }
+
+  if (target_us > now_us) {
+    uint64_t rem_us = target_us - now_us;
+    if (rem_us > 2000ULL)
+      Sleep(DWORD((rem_us - 1500ULL) / 1000ULL));
+    while (QpcNowUs() < target_us)
+      YieldProcessor();
+  }
+
+  uint64_t wake_us = QpcNowUs();
+  {
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    tracker.GetOrCreateLocked(key).last_sleep_us = wake_us;
+  }
+
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D_SetReflexSync(IUnknown *pDev, NV_SET_REFLEX_SYNC_PARAMS *pSetReflexSyncParams) {
+  if (!pDev || !pSetReflexSyncParams)
+    return NVAPI_INVALID_ARGUMENT;
+
+  if (pSetReflexSyncParams->version != NV_SET_REFLEX_SYNC_PARAMS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  auto &st = tracker.GetOrCreateLocked(CanonicalDeviceKey(pDev));
+  if (pSetReflexSyncParams->bDisable)
+    st.reflex_sync_enabled = false;
+  else if (pSetReflexSyncParams->bEnable)
+    st.reflex_sync_enabled = true;
+  st.vblank_interval_us = pSetReflexSyncParams->vblankIntervalUs;
+  st.time_in_queue_us = pSetReflexSyncParams->timeInQueueUs;
+  st.time_in_queue_target_us = pSetReflexSyncParams->timeInQueueUsTarget;
+
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_SetAsyncFrameMarker(ID3D12CommandQueue *pCommandQueue, NV_ASYNC_FRAME_MARKER_PARAMS *pSetAsyncFrameMarkerParams) {
+  if (!pCommandQueue || !pSetAsyncFrameMarkerParams)
+    return NVAPI_INVALID_ARGUMENT;
+
+  if (pSetAsyncFrameMarkerParams->version != NV_ASYNC_FRAME_MARKER_PARAMS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+
+  uint64_t now_us = QpcNowUs();
+  void *key = DeviceKeyFromQueue(pCommandQueue);
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  auto &st = tracker.GetOrCreateLocked(key);
+  tracker.RecordMarkerLocked(st, pSetAsyncFrameMarkerParams->frameID, pSetAsyncFrameMarkerParams->markerType, now_us);
+
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D11_SetAsyncFrameMarker(IUnknown *pDevice, NV_ASYNC_FRAME_MARKER_PARAMS *pSetAsyncFrameMarkerParams) {
+  if (!pDevice || !pSetAsyncFrameMarkerParams)
+    return NVAPI_INVALID_ARGUMENT;
+
+  if (pSetAsyncFrameMarkerParams->version != NV_ASYNC_FRAME_MARKER_PARAMS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+
+  uint64_t now_us = QpcNowUs();
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  auto &st = tracker.GetOrCreateLocked(CanonicalDeviceKey(pDevice));
+  tracker.RecordMarkerLocked(st, pSetAsyncFrameMarkerParams->frameID, pSetAsyncFrameMarkerParams->markerType, now_us);
+
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_NotifyOutOfBandCommandQueue(ID3D12CommandQueue *pCommandQueue, NV_OUT_OF_BAND_CQ_TYPE cqType) {
+  if (!pCommandQueue)
+    return NVAPI_INVALID_ARGUMENT;
+
+  void *key = DeviceKeyFromQueue(pCommandQueue);
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  auto &st = tracker.GetOrCreateLocked(key);
+  st.oob_queues[pCommandQueue] = cqType;
+
   return NVAPI_OK;
 }
 
@@ -669,12 +1003,29 @@ NvAPI_D3D_GetLatency(IUnknown *pDev, NV_LATENCY_RESULT_PARAMS *pGetLatencyParams
   if (!pDev || !pGetLatencyParams)
     return NVAPI_INVALID_ARGUMENT;
 
-  switch (pGetLatencyParams->version) {
-  case NV_LATENCY_RESULT_PARAMS_VER1:
-    memset(pGetLatencyParams->frameReport, 0, sizeof(pGetLatencyParams->frameReport));
-    break;
-  default:
+  if (pGetLatencyParams->version != NV_LATENCY_RESULT_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+
+  memset(pGetLatencyParams->frameReport, 0, sizeof(pGetLatencyParams->frameReport));
+
+  auto &tracker = GetReflexTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  const auto &st = tracker.GetOrCreateLocked(CanonicalDeviceKey(pDev));
+  if (st.valid_frames == 0)
+    return NVAPI_OK;
+
+  /* Collect non-empty frame reports ordered oldest -> newest with newest at index 63 */
+  std::array<NV_LATENCY_RESULT_PARAMS::FrameReport, 64> sorted{};
+  size_t count = 0;
+  for (const auto &fr : st.frames) {
+    if (fr.frameID != 0 || fr.simStartTime != 0 || fr.presentEndTime != 0)
+      sorted[count++] = fr;
+  }
+  std::sort(sorted.begin(), sorted.begin() + count, [](const auto &a, const auto &b) {
+    return a.frameID < b.frameID;
+  });
+  for (size_t i = 0; i < count; i++) {
+    pGetLatencyParams->frameReport[64 - count + i] = sorted[i];
   }
 
   return NVAPI_OK;
@@ -732,7 +1083,7 @@ GetAdapterLuid(WMT::Device device) {
   /**
   TODO: duplicated impl in `dxgi_adapter.cpp`
   */
-  return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+  return WineAdapterLuid(device.registryID());
 }
 
 NVAPI_INTERFACE
@@ -757,6 +1108,15 @@ NvAPI_GPU_GetAdapterIdFromPhysicalGpu(NvPhysicalGpuHandle hPhysicalGpu, void *pO
     return NVAPI_INVALID_ARGUMENT;
 
   *reinterpret_cast<LUID *>(pOSAdapterId) = GetAdapterLuid(target_device);
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGpuHandle *pLogicalGPU) {
+  if (!hPhysicalGPU || !pLogicalGPU)
+    return NVAPI_INVALID_ARGUMENT;
+  /* one Metal device = one logical GPU; both handles are the Metal registry id */
+  *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
   return NVAPI_OK;
 }
 
@@ -795,7 +1155,29 @@ NvAPI_GPU_GetLogicalGpuInfo(NvLogicalGpuHandle hLogicalGpu, NV_LOGICAL_GPU_DATA 
   return NVAPI_OK;
 }
 
+static const char *
+nvapi_name_of(NvU32 id) {
+  for (auto &iface : nvapi_interface_table)
+    if (iface.id == id)
+      return iface.func;
+  return "?";
+}
+
+extern "C" __cdecl void *nvapi_QueryInterface_impl(NvU32 id);
+
 extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+  void *fn = nvapi_QueryInterface_impl(id);
+  static std::mutex m;
+  static std::unordered_set<NvU32> seen;
+  {
+    std::lock_guard<std::mutex> lock(m);
+    if (seen.insert(id).second)
+      WARN("nvapi_QueryInterface ", std::hex, id, std::dec, " ", nvapi_name_of(id), fn ? " -> ok" : " -> NULL");
+  }
+  return fn;
+}
+
+extern "C" __cdecl void *nvapi_QueryInterface_impl(NvU32 id) {
   switch (id) {
   case 0x0150e828:
     return (void *)&NvAPI_Initialize;
@@ -807,6 +1189,8 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
   case 0x6d67533c:
   case 0xb7fbdbfa:
   case 0xc99f4a67:
+  case 0xf3148c42:
+  case 0x6194b19d:
     // unknown functions
     return nullptr;
   case 0x2926aaad:
@@ -883,6 +1267,14 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
     return (void *)&NvAPI_D3D_Sleep;
   case 0x1a587f9c:
     return (void *)&NvAPI_D3D_GetLatency;
+  case 0xb9f6faff:
+    return (void *)&NvAPI_D3D_SetReflexSync;
+  case 0x13c98f73:
+    return (void *)&NvAPI_D3D12_SetAsyncFrameMarker;
+  case 0x59c2c510:
+    return (void *)&NvAPI_D3D11_SetAsyncFrameMarker;
+  case 0x03d6e8cb:
+    return (void *)&NvAPI_D3D12_NotifyOutOfBandCommandQueue;
   case 0x5526cfd1:
     return (void *)&NvAPI_D3D_SetVerticalSyncMode;
   case 0xdc6dc8d3:
@@ -899,6 +1291,8 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
     return (void *)&NvAPI_GPU_GetAdapterIdFromPhysicalGpu;
   case 0x842b066e:
     return (void *)&NvAPI_GPU_GetLogicalGpuInfo;
+  case 0xadd604d1:
+    return (void *)&NvAPI_GetLogicalGPUFromPhysicalGPU;
   default:
     break;
   }

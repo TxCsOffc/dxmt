@@ -356,6 +356,10 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     sig_ctx.pso_sample_mask = pso_sample_mask;
+    SM50_SHADER_VARYING_LINK_DATA *varying_link = nullptr;
+    if (pShaderInternal->dxil &&
+        args_get_data<SM50_SHADER_VARYING_LINK, SM50_SHADER_VARYING_LINK_DATA>(pArgs, &varying_link))
+      sig_ctx.varying_link = varying_link;
     if (pso_pixel_formats)
       memcpy(sig_ctx.pixel_formats, pso_pixel_formats, sizeof(sig_ctx.pixel_formats));
     for (auto &p : pShaderInternal->signature_handlers) {
@@ -368,6 +372,90 @@ llvm::Error convert_dxbc_pixel_shader(
     epilogue.Add([=](llvm::Value *value, IOHelper &io) -> llvm::Expected<llvm::Value *> {
       return io.PopulateDefaultCoverageMask(value, assigned_index, pso_sample_mask);
     });
+  }
+
+  SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS_DATA *depth_bounds = nullptr;
+  if (args_get_data<SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS, SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS_DATA>(pArgs, &depth_bounds)) {
+    const bool ms = depth_bounds->sample_count > 1;
+    const uint32_t samples = std::min(std::max(depth_bounds->sample_count, 1u), 32u);
+    const auto kind = ms ? air::TextureKind::depth_2d_ms : air::TextureKind::depth_2d;
+    const uint32_t pos_idx =
+        func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
+    const uint32_t tex_idx = func_signature.DefineInput(air::ArgumentBindingTexture{
+        .location_index = depth_bounds->depth_texture_index,
+        .array_size = 1,
+        .memory_access = air::MemoryAccess::read,
+        .type =
+            air::MSLTexture{
+                .component_type = air::msl_float,
+                .memory_access = air::MemoryAccess::read,
+                .resource_kind = kind,
+                .resource_kind_logical = kind,
+            },
+        .arg_name = "dxmt_depth_bounds_depth",
+        .raster_order_group = {},
+    });
+    const uint32_t buf_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .buffer_size = 8,
+        .location_index = depth_bounds->bounds_buffer_index,
+        .array_size = 0,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::constant,
+        .type = air::msl_float,
+        .arg_name = "dxmt_depth_bounds",
+        .raster_order_group = {},
+    });
+    /* the mask of samples inside the bounds, computed in the prologue and applied in the epilogue */
+    auto pass_mask = std::make_shared<llvm::Value *>(nullptr);
+    prologue.Add([=](IOHelper &io) -> llvm::Error {
+      auto &ir = io.IR();
+      auto &air = io.AIR();
+      auto *pos = io.Function()->getArg(pos_idx);
+      llvm::Value *coord = llvm::UndefValue::get(llvm::FixedVectorType::get(ir.getInt32Ty(), 2));
+      coord = ir.CreateInsertElement(coord, ir.CreateFPToUI(ir.CreateExtractElement(pos, (uint64_t)0), ir.getInt32Ty()), (uint64_t)0);
+      coord = ir.CreateInsertElement(coord, ir.CreateFPToUI(ir.CreateExtractElement(pos, (uint64_t)1), ir.getInt32Ty()), (uint64_t)1);
+      auto *bounds = io.Function()->getArg(buf_idx);
+      auto *bmin = ir.CreateLoad(ir.getFloatTy(), ir.CreateConstGEP1_32(ir.getFloatTy(), bounds, 0));
+      auto *bmax = ir.CreateLoad(ir.getFloatTy(), ir.CreateConstGEP1_32(ir.getFloatTy(), bounds, 1));
+      llvm::air::Texture tex{
+          .kind = ms ? llvm::air::Texture::depth_2d_ms : llvm::air::Texture::depth_2d,
+          .sample_type = llvm::air::Texture::sample_float,
+          .memory_access = llvm::air::Texture::access_read,
+      };
+      llvm::Value *mask = ir.getInt32(0);
+      for (uint32_t s = 0; s < samples; s++) {
+        auto [depth, _residency] = air.CreateRead(
+            tex, io.Function()->getArg(tex_idx), coord, nullptr, ms ? ir.getInt32(s) : nullptr,
+            ms ? nullptr : ir.getInt32(0)
+        );
+        if (depth->getType()->isVectorTy())
+          depth = ir.CreateExtractElement(depth, (uint64_t)0);
+        auto *inside = ir.CreateAnd(ir.CreateFCmpOGE(depth, bmin), ir.CreateFCmpOLE(depth, bmax));
+        mask = ir.CreateOr(mask, ir.CreateSelect(inside, ir.getInt32(1u << s), ir.getInt32(0)));
+      }
+      *pass_mask = mask;
+      /* no sample passes: drop the fragment before the shader body runs (as the fixed-function test would) */
+      auto *fn = ir.GetInsertBlock()->getParent();
+      auto *discard_bb = llvm::BasicBlock::Create(ir.getContext(), "depth_bounds_discard", fn);
+      auto *cont_bb = llvm::BasicBlock::Create(ir.getContext(), "depth_bounds_pass", fn);
+      ir.CreateCondBr(ir.CreateICmpEQ(mask, ir.getInt32(0)), discard_bb, cont_bb);
+      ir.SetInsertPoint(discard_bb);
+      air.CreateDiscard();
+      ir.CreateBr(cont_bb);
+      ir.SetInsertPoint(cont_bb);
+      return llvm::Error::success();
+    });
+    if (ms) {
+      const bool coverage_written = pShaderInternal->ps_has_coverage_output || pso_sample_mask != 0xffffffff;
+      const uint32_t cov_idx = func_signature.DefineOutput(air::OutputCoverageMask{});
+      epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+        auto &ir = io.IR();
+        llvm::Value *mask = *pass_mask;
+        if (coverage_written)
+          mask = ir.CreateAnd(ir.CreateExtractValue(ret, {cov_idx}), mask);
+        return ir.CreateInsertValue(ret, mask, {cov_idx});
+      });
+    }
   }
 
   auto binding_map = rootsig ? setup_binding_rootsig(
@@ -603,6 +691,10 @@ llvm::Error convert_dxbc_vertex_shader(
     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
     sig_ctx.ia_layout = ia_layout;
     sig_ctx.skip_vertex_output = rasterization_disabled;
+    SM50_SHADER_VARYING_LINK_DATA *varying_link = nullptr;
+    if (pShaderInternal->dxil && !rasterization_disabled &&
+        args_get_data<SM50_SHADER_VARYING_LINK, SM50_SHADER_VARYING_LINK_DATA>(pArgs, &varying_link))
+      sig_ctx.varying_link = varying_link;
     for (auto &p : pShaderInternal->signature_handlers) {
       p(sig_ctx);
     }
@@ -1284,6 +1376,21 @@ AIRCONV_API void SM50Destroy(sm50_shader_t pShader) {
   delete (dxmt::dxbc::SM50ShaderInternal *)pShader;
 }
 
+AIRCONV_API int SM50GetVaryingLink(
+  sm50_shader_t pVertexShader, sm50_shader_t pPixelShader, SM50_SHADER_VARYING_LINK_DATA *pLinkOut
+) {
+  using namespace dxmt::dxbc;
+  auto vs = (SM50ShaderInternal *)pVertexShader;
+  auto ps = (SM50ShaderInternal *)pPixelShader;
+  if (!vs || !pLinkOut || !vs->dxil || (ps && !ps->dxil))
+    return 1;
+  memset(pLinkOut, 0, sizeof(*pLinkOut));
+  pLinkOut->type = SM50_SHADER_VARYING_LINK;
+  if (!ps)
+    return 0;
+  return dxmt::dxil::fill_varying_link(ps, pLinkOut) ? 0 : 1;
+}
+
 AIRCONV_API int SM50Compile(
   sm50_shader_t pShader, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
@@ -1322,6 +1429,8 @@ AIRCONV_API int SM50Compile(
     linkMSAD(*pModule);
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
+  if (shader_info.use_raytracing)
+    linkRayQuery(*pModule);
 
   runOptimizationPasses(*pModule);
 
@@ -1334,6 +1443,107 @@ AIRCONV_API int SM50Compile(
 
   writer.Write(*pModule, OS);
 
+  pModule.reset();
+
+  *ppBitcode = (sm50_bitcode_t)compiled;
+  return 0;
+}
+
+/* a DXIL library may come as a DXBC container (DXIL part) or as the bare program */
+static bool
+GetDXILProgram(const void *pBytecode, size_t BytecodeSize, const void **ppDxil, size_t *pDxilSize) {
+  if (BytecodeSize >= 4 && memcmp(pBytecode, "DXBC", 4) == 0) {
+    microsoft::CDXBCParser DXBCParser;
+    if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK)
+      return false;
+    UINT32 idx = DXBCParser.FindNextMatchingBlob(microsoft::DXBC_DXIL, 0);
+    if (idx == DXBC_BLOB_NOT_FOUND)
+      return false;
+    *ppDxil = DXBCParser.GetBlob(idx);
+    *pDxilSize = DXBCParser.GetBlobSize(idx);
+    return true;
+  }
+  *ppDxil = pBytecode;
+  *pDxilSize = BytecodeSize;
+  return true;
+}
+
+AIRCONV_API int SM50InspectRaytracingLibrary(
+  const void *pDxilBytecode, size_t BytecodeLength,
+  struct SM50_RT_EXPORT_INFO *pExportsOut, uint32_t *pExportCountInOut,
+  sm50_error_t *ppError
+) {
+  using namespace dxmt::dxbc;
+  if (ppError)
+    *ppError = nullptr;
+  auto errorObj = std::make_unique<SM50ErrorInternal>();
+  llvm::raw_svector_ostream errorOut(errorObj->buf);
+  const void *dxil;
+  size_t dxil_size;
+  if (!pExportCountInOut || !GetDXILProgram(pDxilBytecode, BytecodeLength, &dxil, &dxil_size)) {
+    errorOut << "Invalid DXIL library\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
+  if (auto err = dxmt::dxil::inspect_raytracing_library(dxil, dxil_size, pExportsOut, pExportCountInOut)) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
+  return 0;
+}
+
+AIRCONV_API int SM50CompileRaytracingExport(
+  const void *pDxilBytecode, size_t BytecodeLength,
+  const struct SM50_SHADER_RT_EXPORT_DATA *pArgs,
+  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+) {
+  using namespace llvm;
+  using namespace dxmt;
+  using namespace dxmt::dxbc;
+  if (ppError)
+    *ppError = nullptr;
+  auto errorObj = std::make_unique<SM50ErrorInternal>();
+  llvm::raw_svector_ostream errorOut(errorObj->buf);
+  const void *dxil;
+  size_t dxil_size;
+  if (!ppBitcode || !pArgs || !GetDXILProgram(pDxilBytecode, BytecodeLength, &dxil, &dxil_size)) {
+    errorOut << "Invalid arguments\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
+
+  LLVMContext context;
+  context.setOpaquePointers(false);
+  auto pModule = std::make_unique<Module>("shader.air", context);
+  initializeModule(*pModule);
+
+  bool uses_ray_query = false;
+  if (auto err = dxmt::dxil::compile_raytracing_export(
+          dxil, dxil_size, pArgs, FunctionName, context, *pModule, uses_ray_query
+      )) {
+    errorOut << llvm::toString(std::move(err));
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
+
+  linkRTRuntime(*pModule);
+  if (uses_ray_query)
+    linkRayQuery(*pModule);
+  linkMSAD(*pModule);
+  linkSamplePos(*pModule);
+
+  /* every export of a pipeline is linked into one Metal pipeline: only the export itself stays visible, the
+     runtime helpers it pulled in must not clash with the other exports' copies */
+  for (auto &F : *pModule)
+    if (!F.isDeclaration() && F.getName() != FunctionName)
+      F.setLinkage(GlobalValue::InternalLinkage);
+  for (auto &G : pModule->globals())
+    if (!G.isDeclaration())
+      G.setLinkage(GlobalValue::InternalLinkage);
+
+  runOptimizationPasses(*pModule);
+
+  auto compiled = new SM50CompiledBitcodeInternal();
+  raw_svector_ostream OS(compiled->vec);
+  metallib::MetallibWriter writer;
+  writer.Write(*pModule, OS);
   pModule.reset();
 
   *ppBitcode = (sm50_bitcode_t)compiled;
@@ -1381,6 +1591,8 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
     linkMSAD(*pModule);
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
+  if (shader_info.use_raytracing)
+    linkRayQuery(*pModule);
   linkTessellation(*pModule);
 
   runOptimizationPasses(*pModule);
@@ -1442,6 +1654,8 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
     linkMSAD(*pModule);
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
+  if (shader_info.use_raytracing)
+    linkRayQuery(*pModule);
   linkTessellation(*pModule);
   
   runOptimizationPasses(*pModule);
@@ -1484,7 +1698,9 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
 
   context.setOpaquePointers(false);
 
-  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info;
+  auto &shader_info = pGeometryShader
+                          ? ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info
+                          : ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
@@ -1502,6 +1718,8 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
     linkMSAD(*pModule);
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
+  if (shader_info.use_raytracing)
+    linkRayQuery(*pModule);
 
   runOptimizationPasses(*pModule);
 
@@ -1543,25 +1761,38 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
 
   context.setOpaquePointers(false);
 
-  auto &shader_info =
-    ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info;
+  auto &shader_info = pGeometryShader
+                          ? ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info
+                          : ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
 
-  if (auto err = dxmt::dxbc::convert_dxbc_geometry_shader(
-        (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName,
-        (dxbc::SM50ShaderInternal *)pVertexShader, context, *pModule,
-        pGeometryShaderArgs
-      )) {
-    errorOut << llvm::toString(std::move(err));
-    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  if (!pGeometryShader) {
+    if (auto err = dxmt::dxbc::convert_conservative_mesh_shader(
+          (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, context, *pModule, pGeometryShaderArgs
+        )) {
+      errorOut << llvm::toString(std::move(err));
+      SM50_RETURN_ERROR(errorObj, ppError, 1);
+    }
+    linkConservative(*pModule);
+  } else {
+    if (auto err = dxmt::dxbc::convert_dxbc_geometry_shader(
+          (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName,
+          (dxbc::SM50ShaderInternal *)pVertexShader, context, *pModule,
+          pGeometryShaderArgs
+        )) {
+      errorOut << llvm::toString(std::move(err));
+      SM50_RETURN_ERROR(errorObj, ppError, 1);
+    }
   }
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
+  if (shader_info.use_raytracing)
+    linkRayQuery(*pModule);
   
   runOptimizationPasses(*pModule);
 

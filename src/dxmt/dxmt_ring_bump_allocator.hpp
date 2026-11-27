@@ -11,7 +11,8 @@ namespace dxmt {
 
 constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
 constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
-constexpr size_t kStagingBlockLifetime = 300;
+constexpr size_t kStagingBlockSizeForCopyTemp = 0x800000; // 8MB
+constexpr size_t kStagingBlockLifetime = 32;
 
 template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
 

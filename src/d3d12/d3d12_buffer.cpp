@@ -34,15 +34,19 @@ public:
   HRESULT
   Initialize(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
-      const D3D12_CLEAR_VALUE *OptimizedClearValue, MTLD3D12Heap *pHeap, UINT64 Offset
+      const D3D12_CLEAR_VALUE *OptimizedClearValue, MTLD3D12Heap *pHeap, UINT64 Offset, bool reserved = false
   ) {
     if (OptimizedClearValue)
       return E_INVALIDARG;
 
     // TODO: validate and normalize
     desc_ = *pDesc;
-    heap_props_ = *pHeapProps;
+    if (pHeapProps)
+      heap_props_ = *pHeapProps;
+    else
+      heap_props_ = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     heap_flags_ = HeapFlags;
+    is_reserved = reserved;
 
     if (desc_.Alignment) {
       if (desc_.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
@@ -60,18 +64,53 @@ public:
     buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
 
     Flags<BufferAllocationFlag> flags;
-    if (pHeap)
+    if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+      flags.set(BufferAllocationFlag::GpuWritable);
+    }
+    if (reserved) {
+      Rc<BufferAllocation> sparse_alloc;
+      if (device_->GetMTLDevice().supportsPlacementSparse()) {
+        sparse_alloc = buffer->allocateSparse(flags, WMTSparsePageSize64);
+      }
+      if (!sparse_alloc) {
+        WARN("CreateReservedBuffer: placement sparse unsupported or failed, falling back to private buffer");
+        is_sparse_fallback = true;
+        flags.set(BufferAllocationFlag::GpuPrivate);
+        sparse_alloc = buffer->allocate(flags);
+      }
+      buffer->rename(std::move(sparse_alloc));
+
+      UINT tile_count = desc_.Width ? static_cast<UINT>(align<uint64_t>(desc_.Width, kD3D12TileSize) / kD3D12TileSize) : 1u;
+      sparse_info = std::make_unique<SparseTilingInfo>();
+      sparse_info->is_buffer = true;
+      sparse_info->total_tile_count = tile_count;
+      sparse_info->mip_levels = 1;
+      sparse_info->array_length = 1;
+      sparse_info->packed_mips = {0, 0, 0, 0};
+      sparse_info->tile_shape = {static_cast<UINT>(kD3D12TileSize), 1, 1};
+      sparse_info->tilings.push_back({tile_count, 1, 1, 0});
+      sparse_info->tiles.resize(tile_count);
+      for (UINT i = 0; i < tile_count; i++) {
+        sparse_info->tiles[i].buffer_tile_index = i;
+      }
+    } else if (pHeap) {
       buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
-    else
+    } else {
       buffer->rename(buffer->allocate(flags));
+    }
     device_->RegisterResidencyAndVA(buffer->current());
 
     return S_OK;
   };
 
   ~MTLD3D12Buffer() {
-    if (buffer)
+    if (buffer) {
+      if (device_->GetRTRegistry().HasAnyAS()) {
+        auto base = buffer->current()->gpuAddress();
+        device_->GetRTRegistry().EvictRange(base, base + buffer->length());
+      }
       device_->UnregisterResidencyAndVA(buffer->current());
+    }
   }
 
   HRESULT
@@ -97,6 +136,8 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) {
+    if (is_reserved)
+      return E_INVALIDARG;
     if (Subresource)
       return E_INVALIDARG;
     if (heap_props_.Type == D3D12_HEAP_TYPE_DEFAULT)
@@ -137,6 +178,8 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS *pFlags) {
+    if (is_reserved)
+      return E_INVALIDARG;
     if (pHeapProps)
       *pHeapProps = heap_props_;
     if (pFlags)
@@ -238,21 +281,33 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    IMPLEMENT_ME
-    return S_OK;
+    return E_INVALIDARG;
   };
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateDepthStencilView(const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    IMPLEMENT_ME
-    return S_OK;
+    return E_INVALIDARG;
   };
 
   virtual void STDMETHODCALLTYPE GetResourceTiling(
-      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) {
-    IMPLEMENT_ME
+    if (sparse_info) {
+      sparse_info->fillGetResourceTiling(
+          TotalTileCount, PackedMipInfo, StandardTileShape, SubresourceTilingCount, FirstSubresourceTiling,
+          SubresourceTilings
+      );
+      return;
+    }
+    if (TotalTileCount)
+      *TotalTileCount = 0;
+    if (PackedMipInfo)
+      *PackedMipInfo = {};
+    if (StandardTileShape)
+      *StandardTileShape = {};
+    if (SubresourceTilingCount)
+      *SubresourceTilingCount = 0;
   };
 };
 
@@ -283,6 +338,22 @@ CreatePlacedBuffer(
     return E_INVALIDARG;
 
   HRESULT hr = buffer->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, OptimizedClearValue, pHeap, Offset);
+  if (FAILED(hr))
+    return hr;
+  if (!ppResource)
+    return S_FALSE;
+  return buffer->QueryInterface(riid, ppResource);
+}
+
+HRESULT
+CreateReservedBuffer(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+) {
+  if (pDesc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
+    return E_INVALIDARG;
+  auto buffer = Com(new MTLD3D12Buffer(pDevice));
+  HRESULT hr = buffer->Initialize(nullptr, D3D12_HEAP_FLAG_NONE, pDesc, OptimizedClearValue, nullptr, 0, true);
   if (FAILED(hr))
     return hr;
   if (!ppResource)

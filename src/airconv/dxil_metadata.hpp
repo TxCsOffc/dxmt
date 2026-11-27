@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace dxmt::dxil {
@@ -195,11 +196,13 @@ struct Property {
     GSState gs_state;
     HSState hs_state;
     DSState ds_state;
+    uint32_t u32_val;
   };
 };
 
 struct Resource {
   uint32_t id = 0;
+  const llvm::Value *symbol = nullptr;
   ResourceClass resource_class = ResourceClass::SRV;
   uint32_t space = 0;
   uint32_t lower_bound = 0;
@@ -214,14 +217,25 @@ struct Resource {
   uint32_t element_stride = 0;
 };
 
+struct DirectHeapHandle {
+  ResourceClass resource_class = ResourceClass::SRV;
+  uint32_t range_id = 0;
+};
+
 struct EntryPoint {
+  std::string name;
   const llvm::Function *function = nullptr;
   const llvm::Function *function_pc = nullptr;
+  uint32_t shader_kind = 0;
+  uint32_t payload_size = 0;
+  uint32_t attrib_size = 0;
+  uint32_t auto_binding_space = 0;
   std::vector<SignatureElement> inputs;
   std::vector<SignatureElement> outputs;
   std::vector<SignatureElement> patch_constants;
   std::vector<Resource> resources;
   std::vector<Property> properties;
+  std::unordered_map<const llvm::Value *, DirectHeapHandle> direct_heap_handles;
 };
 
 llvm::Expected<EntryPoint> parse_entry_point_for(const llvm::Function &function);

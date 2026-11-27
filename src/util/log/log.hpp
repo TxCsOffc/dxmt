@@ -78,6 +78,14 @@ private:
 
 #define WARN(...) Logger::warn(str::format(__VA_ARGS__))
 
+#define WARN_ONCE(...)                                                         \
+  do {                                                                         \
+    static bool s_warnShown = false;                                           \
+    if (!std::exchange(s_warnShown, true)) {                                   \
+      Logger::warn(str::format(__VA_ARGS__));                                  \
+    }                                                                          \
+  } while (0)
+
 #define ERR(...) Logger::err(str::format(__VA_ARGS__))
 
 #define ERR_ONCE(...)                                                          \

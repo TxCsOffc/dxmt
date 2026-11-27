@@ -82,9 +82,11 @@ public:
       return E_INVALIDARG;
 
     WMTHeapInfo info;
-    info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
+    /* placed resources are created with the default CPU cache mode and untracked hazards: Metal aborts when a
+       sub-resource's mode differs from its heap's, so the heap must not be write-combined */
+    info.options = WMTResourceHazardTrackingModeUntracked;
     info.size = size_aligned;
-    info.sparse_page_size = WMTSparsePageSize16;
+    info.sparse_page_size = WMTSparsePageSize64;
     info.type = WMTHeapTypePlacement;
 
     heap = device_->GetMTLDevice().newHeap(info);

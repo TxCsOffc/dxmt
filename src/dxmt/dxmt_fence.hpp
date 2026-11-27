@@ -19,9 +19,11 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "log/log.hpp"
 #include "thread.hpp"
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace dxmt {
 
@@ -30,44 +32,67 @@ public:
   void incRef();
   void decRef();
 
+  /* D3D12 lets a fence value go down (games use a fence as a 0/1 flag). A Metal shared event only
+   * counts up, so the game's values live in "epochs": metal = base_ + value. Going down starts a new
+   * epoch above everything signaled so far; the event itself is never replaced, so GPU waits and
+   * SetEventOnCompletion listeners registered earlier are not orphaned. */
   WMT::SharedEvent
   sharedEvent() const {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
     return event_;
+  }
+
+  /* metal value that corresponds to the game's value in the current epoch */
+  uint64_t
+  toMetal(uint64_t value) const {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return base_ + value;
   }
 
   uint64_t
   completedValue() {
-    return event_.signaledValue();
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    uint64_t m = event_.signaledValue();
+    if (m >= base_)
+      return m - base_;
+    /* the signal that opened this epoch has not executed yet: report the previous epoch */
+    return m >= prev_base_ ? m - prev_base_ : 0;
   }
 
   void
   signal(uint64_t value) {
-    if (value < last_signaled_)
-      reset();
-    else if (value == last_signaled_)
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (value == last_signaled_ && metal_signaled_)
       return;
-    event_.signalValue(value);
-    last_signaled_ = value;
+    uint64_t m = advance(value);
+    event_.signalValue(m);
   };
 
   void
   signal(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    if (value < last_signaled_)
-      reset();
-    else if (value == last_signaled_)
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (value == last_signaled_ && metal_signaled_)
       return;
-    cmdbuf.encodeSignalEvent(event_, value);
-    last_signaled_ = value;
+    uint64_t m = advance(value);
+    cmdbuf.encodeSignalEvent(event_, m);
   }
 
   void
   wait(uint64_t value, uint64_t timeout = ~0ULL) {
-    event_.waitUntilSignaledValue(value, timeout);
+    WMT::Reference<WMT::SharedEvent> ev;
+    uint64_t m;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      ev = event_;
+      m = base_ + value;
+    }
+    ev.waitUntilSignaledValue(m, timeout);
   }
 
   void
   wait(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    cmdbuf.encodeWaitForEvent(event_, value);
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    cmdbuf.encodeWaitForEvent(event_, base_ + value);
   }
 
   void reset();
@@ -77,7 +102,23 @@ public:
 private:
   WMT::Device device_;
   WMT::Reference<WMT::SharedEvent> event_;
-  uint64_t last_signaled_ = 0;
+  uint64_t last_signaled_ = 0;  /* game value of the last signal */
+  uint64_t metal_signaled_ = 0; /* highest metal value requested so far */
+  uint64_t base_ = 0;
+  uint64_t prev_base_ = 0;
+
+  /* caller holds mutex_ */
+  uint64_t
+  advance(uint64_t value) {
+    if (base_ + value <= metal_signaled_ && metal_signaled_) {
+      prev_base_ = base_;
+      base_ = metal_signaled_ + 1 - value;
+    }
+    last_signaled_ = value;
+    metal_signaled_ = base_ + value;
+    return metal_signaled_;
+  }
+  mutable dxmt::mutex mutex_;
   std::atomic<uint32_t> refcount_ = {0u};
 };
 

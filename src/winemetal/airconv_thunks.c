@@ -168,3 +168,52 @@ AIRCONV_API void SM50GetArgumentsInfo(
   params.arguments = pArguments;
   UNIX_CALL(sm50_get_arguments_info, &params);
 };
+
+AIRCONV_API int
+SM50InspectRaytracingLibrary(
+    const void *pDxilBytecode, size_t BytecodeLength, struct SM50_RT_EXPORT_INFO *pExportsOut,
+    uint32_t *pExportCountInOut, sm50_error_t *ppError
+) {
+  struct sm50_inspect_raytracing_library_params params;
+  params.bytecode = pDxilBytecode;
+  params.bytecode_size = BytecodeLength;
+  params.exports = pExportsOut;
+  params.export_count = pExportCountInOut;
+  params.error = ppError;
+  params.ret = 1;
+  if (UNIX_CALL(sm50_inspect_raytracing_library, &params))
+    return -1;
+  return params.ret;
+}
+
+AIRCONV_API int
+SM50GetVaryingLink(
+    sm50_shader_t pVertexShader, sm50_shader_t pPixelShader, struct SM50_SHADER_VARYING_LINK_DATA *pLinkOut
+) {
+  struct sm50_get_varying_link_params params;
+  params.vertex_shader = pVertexShader;
+  params.pixel_shader = pPixelShader;
+  params.link = pLinkOut;
+  params.ret = 1;
+  if (UNIX_CALL(sm50_get_varying_link, &params))
+    return -1;
+  return params.ret;
+}
+
+AIRCONV_API int
+SM50CompileRaytracingExport(
+    const void *pDxilBytecode, size_t BytecodeLength, const struct SM50_SHADER_RT_EXPORT_DATA *pArgs,
+    const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+) {
+  struct sm50_compile_raytracing_export_params params;
+  params.bytecode = pDxilBytecode;
+  params.bytecode_size = BytecodeLength;
+  params.args = pArgs;
+  params.func_name = FunctionName;
+  params.bitcode = ppBitcode;
+  params.error = ppError;
+  params.ret = 1;
+  if (UNIX_CALL(sm50_compile_raytracing_export, &params))
+    return -1;
+  return params.ret;
+}

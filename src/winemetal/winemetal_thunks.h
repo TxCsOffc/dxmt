@@ -364,6 +364,33 @@ struct unixcall_mtlcountersamplebuffer_newtimestampbuffer {
   obj_handle_t ret;
 };
 
+struct unixcall_mtlcommandbuffer_rendercommandencoder_samplepositions {
+  obj_handle_t cmdbuf;
+  struct WMTMemoryPointer info;
+  struct WMTMemoryPointer positions;
+  uint32_t count;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtldevice_newframeinterpolator {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer info;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtlcommandbuffer_frame_interpolation {
+  obj_handle_t cmdbuf;
+  obj_handle_t interpolator;
+  struct WMTConstMemoryPointer props;
+};
+
+struct unixcall_mtldevice_sampletimestamps {
+  obj_handle_t device;
+  uint64_t cpu_timestamp;
+  uint64_t gpu_timestamp;
+};
+
 struct unixcall_mtlcountersamplebuffer_resolvecounterrange {
   obj_handle_t sample_buffer;
   uint32_t start;
@@ -374,6 +401,26 @@ struct unixcall_mtlcountersamplebuffer_resolvecounterrange {
 
 struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers {
   obj_handle_t cmdbuf;
+  struct WMTMemoryPointer attachments;
+  uint64_t num_attachments;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtlcommandbuffer_computecommandencoderwithsamplebuffers {
+  obj_handle_t cmdbuf;
+  struct WMTMemoryPointer attachments;
+  uint64_t num_attachments;
+  uint32_t concurrent;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtlcommandbuffer_rendercommandencoderwithsamplebuffers {
+  obj_handle_t cmdbuf;
+  struct WMTMemoryPointer info;
+  struct WMTMemoryPointer positions;
+  uint32_t count;
+  uint32_t reserved;
   struct WMTMemoryPointer attachments;
   uint64_t num_attachments;
   obj_handle_t ret;
@@ -433,6 +480,87 @@ struct unixcall_mtldevice_newicb {
   uint64_t max_count;
   uint64_t options;
   obj_handle_t ret;
+};
+
+struct unixcall_mtldevice_supportsplacementsparse {
+  obj_handle_t device;
+  bool ret;
+};
+
+struct unixcall_mtldevice_sparsetilesize {
+  obj_handle_t device;
+  enum WMTTextureType texture_type;
+  enum WMTPixelFormat pixel_format;
+  uint32_t sample_count;
+  enum WMTSparsePageSize page_size;
+  struct WMTSize ret;
+};
+
+struct unixcall_mtldevice_newplacementsparsetexture {
+  obj_handle_t device;
+  struct WMTMemoryPointer info;
+  enum WMTSparsePageSize page_size;
+  uint32_t ret_first_mip_in_tail;
+  uint64_t ret_tail_size_in_bytes;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtldevice_newplacementsparsebuffer {
+  obj_handle_t device;
+  struct WMTMemoryPointer info;
+  enum WMTSparsePageSize page_size;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtl4commandqueue_updatemappings {
+  obj_handle_t queue;
+  obj_handle_t resource;
+  obj_handle_t heap;
+  struct WMTConstMemoryPointer ops;
+  uint32_t count;
+  uint32_t reserved;
+};
+
+struct unixcall_mtl4commandqueue_copymappings {
+  obj_handle_t queue;
+  obj_handle_t src_resource;
+  obj_handle_t dst_resource;
+  struct WMTConstMemoryPointer ops;
+  uint32_t count;
+  uint32_t reserved;
+};
+
+struct unixcall_mtldevice_as_sizes {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer desc;
+  struct WMTAccelerationStructureSizes ret;
+};
+
+struct unixcall_mtldevice_new_linked_compute_pso {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer info;
+  obj_handle_t ret_pso;
+  obj_handle_t ret_error;
+};
+
+struct unixcall_mtlvft_setfunction {
+  obj_handle_t table;
+  obj_handle_t fn_handle;
+  uint64_t index;
+};
+
+struct unixcall_mtlcomputepipeline_functionhandle {
+  obj_handle_t pso;
+  obj_handle_t function;
+  obj_handle_t ret;
+};
+
+struct unixcall_wmt_display_vblank {
+  uint32_t display_id;
+  uint32_t wait;
+  struct WMTMemoryPointer info;
+  uint64_t ret;
 };
 
 #pragma pack(pop)

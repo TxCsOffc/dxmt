@@ -440,7 +440,7 @@ Converter::LoadTexture(const SrcOperandResource &SrcOp) {
 
   return llvm::Optional<TextureResourceHandle>(
       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
+       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->FallbackPointer, descriptor->FallbackFormat}
   );
 }
 
@@ -459,7 +459,7 @@ Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
 
   return llvm::Optional<TextureResourceHandle>(
       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
+       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->FallbackPointer, descriptor->FallbackFormat}
   );
 }
 
@@ -478,7 +478,7 @@ Converter::LoadTexture(const AtomicDstOperandUAV &DstOp) {
 
   return llvm::Optional<TextureResourceHandle>(
       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, swizzle_identity,
-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
+       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->FallbackPointer, descriptor->FallbackFormat}
   );
 }
 
@@ -1352,6 +1352,79 @@ Converter::operator()(const InstBitFiledInsert &bfi) {
   StoreOperand(bfi.dst, Result);
 }
 
+static std::pair<llvm::Value *, llvm::Value *>
+EmitDXBCTexelRead(
+    llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, const TextureResourceHandle &Tex,
+    llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex, llvm::Value *LOD, llvm::Value *OOB
+) {
+  if (Tex.Logical != llvm::air::Texture::texture_buffer || !Tex.FallbackPointer || !Tex.FallbackFormat || !OOB) {
+    if (OOB)
+      Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+    return air.CreateRead(Tex.Texture, Tex.Handle, Address, ArrayIndex, SampleIndex, LOD, Tex.GlobalCoherent);
+  }
+  auto &Ctx = air.getContext();
+  auto *Fn = ir.GetInsertBlock()->getParent();
+  auto *FastBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb.fast", Fn);
+  auto *SparseChkBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb.sparse_chk", Fn);
+  auto *SparseLdBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb.sparse_ld", Fn);
+  auto *MergeBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb.merge", Fn);
+  ir.CreateCondBr(ir.CreateICmpNE(Tex.FallbackFormat, ir.getInt64(0)), SparseChkBB, FastBB);
+
+  ir.SetInsertPoint(FastBB);
+  auto *FastAddr = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+  auto [FastVal, FastRes] =
+      air.CreateRead(Tex.Texture, Tex.Handle, FastAddr, ArrayIndex, SampleIndex, LOD, Tex.GlobalCoherent);
+  auto *FastEndBB = ir.GetInsertBlock();
+  ir.CreateBr(MergeBB);
+
+  ir.SetInsertPoint(SparseChkBB);
+  ir.CreateCondBr(OOB, MergeBB, SparseLdBB);
+
+  ir.SetInsertPoint(SparseLdBB);
+  const char *HelperName = "dxmt_sparse_texel_load_f32";
+  llvm::Type *RetElemTy = ir.getFloatTy();
+  if (Tex.Texture.sample_type == llvm::air::Texture::sample_int ||
+      Tex.Texture.sample_type == llvm::air::Texture::sample_short) {
+    HelperName = "dxmt_sparse_texel_load_s32";
+    RetElemTy = ir.getInt32Ty();
+  } else if (Tex.Texture.sample_type == llvm::air::Texture::sample_uint ||
+             Tex.Texture.sample_type == llvm::air::Texture::sample_ushort) {
+    HelperName = "dxmt_sparse_texel_load_u32";
+    RetElemTy = ir.getInt32Ty();
+  }
+  auto *HelperTy = llvm::FunctionType::get(
+      llvm::FixedVectorType::get(RetElemTy, 4), {ir.getInt64Ty(), ir.getInt32Ty(), ir.getInt32Ty()}, false
+  );
+  llvm::Value *SparseVal = ir.CreateCall(
+      air.getModule()->getOrInsertFunction(HelperName, HelperTy),
+      {Tex.FallbackPointer, Address, ir.CreateTrunc(Tex.FallbackFormat, ir.getInt32Ty())}
+  );
+  if (SparseVal->getType() != FastVal->getType()) {
+    auto *DstVec = llvm::cast<llvm::FixedVectorType>(FastVal->getType());
+    if (RetElemTy->isFloatTy() && DstVec->getElementType()->isHalfTy())
+      SparseVal = ir.CreateFPTrunc(SparseVal, FastVal->getType());
+    else if (RetElemTy->isIntegerTy() && DstVec->getElementType()->isIntegerTy())
+      SparseVal = ir.CreateTrunc(SparseVal, FastVal->getType());
+  }
+  auto *SparseEndBB = ir.GetInsertBlock();
+  ir.CreateBr(MergeBB);
+
+  ir.SetInsertPoint(MergeBB);
+  auto *PhiVal = ir.CreatePHI(FastVal->getType(), 3);
+  PhiVal->addIncoming(FastVal, FastEndBB);
+  PhiVal->addIncoming(llvm::Constant::getNullValue(FastVal->getType()), SparseChkBB);
+  PhiVal->addIncoming(SparseVal, SparseEndBB);
+  llvm::Value *PhiRes = nullptr;
+  if (FastRes) {
+    auto *PhiR = ir.CreatePHI(FastRes->getType(), 3);
+    PhiR->addIncoming(FastRes, FastEndBB);
+    PhiR->addIncoming(ir.getFalse(), SparseChkBB);
+    PhiR->addIncoming(ir.getTrue(), SparseEndBB);
+    PhiRes = PhiR;
+  }
+  return {PhiVal, PhiRes};
+}
+
 void
 Converter::operator()(const InstLoad &load) {
   using namespace llvm::air;
@@ -1418,13 +1491,10 @@ Converter::operator()(const InstLoad &load) {
   if (!Offset->isNullValue())
     Address = ir.CreateAdd(Address, Offset);
 
-  if (OOB)
-    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
-
   llvm::Value *LOD = LoadOperand(load.src_address, kMaskComponentW);
 
   auto [Value, Residency] =
-      air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, LOD, Tex->GlobalCoherent);
+      EmitDXBCTexelRead(ir, air, *Tex, Address, ArrayIndex, SampleIndex, LOD, OOB);
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
 }
@@ -1473,12 +1543,9 @@ Converter::operator()(const InstLoadUAVTyped &load) {
 
   if (Tex->Texture.memory_access == Texture::acesss_readwrite)
     air.CreateTextureFence(Tex->Texture, Tex->Handle);
-  
-  if (OOB)
-    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
 
   auto [Value, Residency] =
-      air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, air.getInt(0), Tex->GlobalCoherent);
+      EmitDXBCTexelRead(ir, air, *Tex, Address, ArrayIndex, SampleIndex, air.getInt(0), OOB);
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
 }
@@ -1492,10 +1559,12 @@ Converter::operator()(const InstStoreUAVTyped &store) {
     return;
   llvm::Value *Address = nullptr;
   llvm::Value *ArrayIndex = nullptr;
+  llvm::Value *OOB = nullptr;
 
   switch (Tex->Logical) {
   case Texture::texture_buffer:
     Address = LoadOperand(store.src_address, kMaskComponentX);
+    OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
     Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
     break;
   case Texture::texture1d:
@@ -1522,6 +1591,55 @@ Converter::operator()(const InstStoreUAVTyped &store) {
   }
 
   auto Value = LoadOperand(store.src, kMaskAll);
+
+  if (Tex->Logical == Texture::texture_buffer && Tex->FallbackPointer && Tex->FallbackFormat) {
+    auto &Ctx = air.getContext();
+    auto *Fn = ir.GetInsertBlock()->getParent();
+    auto *FastBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb_st.fast", Fn);
+    auto *SparseChkBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb_st.sparse_chk", Fn);
+    auto *SparseStBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb_st.sparse_st", Fn);
+    auto *MergeBB = llvm::BasicBlock::Create(Ctx, "dxbc_tb_st.merge", Fn);
+    ir.CreateCondBr(ir.CreateICmpNE(Tex->FallbackFormat, ir.getInt64(0)), SparseChkBB, FastBB);
+
+    ir.SetInsertPoint(FastBB);
+    air.CreateWrite(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
+    ir.CreateBr(MergeBB);
+
+    ir.SetInsertPoint(SparseChkBB);
+    ir.CreateCondBr(OOB, MergeBB, SparseStBB);
+
+    ir.SetInsertPoint(SparseStBB);
+    const char *HelperName = "dxmt_sparse_texel_store_f32";
+    llvm::Type *ArgElemTy = ir.getFloatTy();
+    bool IsSigned = false;
+    if (Tex->Texture.sample_type == Texture::sample_int || Tex->Texture.sample_type == Texture::sample_short) {
+      HelperName = "dxmt_sparse_texel_store_s32";
+      ArgElemTy = ir.getInt32Ty();
+      IsSigned = true;
+    } else if (Tex->Texture.sample_type == Texture::sample_uint || Tex->Texture.sample_type == Texture::sample_ushort) {
+      HelperName = "dxmt_sparse_texel_store_u32";
+      ArgElemTy = ir.getInt32Ty();
+    }
+    auto *ArgVecTy = llvm::FixedVectorType::get(ArgElemTy, 4);
+    llvm::Value *StoreVal = Value;
+    if (StoreVal->getType() != ArgVecTy) {
+      auto *SrcElem = llvm::cast<llvm::FixedVectorType>(StoreVal->getType())->getElementType();
+      if (SrcElem->isHalfTy() && ArgElemTy->isFloatTy())
+        StoreVal = ir.CreateFPExt(StoreVal, ArgVecTy);
+      else if (SrcElem->isIntegerTy() && ArgElemTy->isIntegerTy())
+        StoreVal = IsSigned ? ir.CreateSExt(StoreVal, ArgVecTy) : ir.CreateZExt(StoreVal, ArgVecTy);
+    }
+    auto *HelperTy = llvm::FunctionType::get(
+        ir.getVoidTy(), {ir.getInt64Ty(), ir.getInt32Ty(), ir.getInt32Ty(), ArgVecTy}, false
+    );
+    ir.CreateCall(
+        air.getModule()->getOrInsertFunction(HelperName, HelperTy),
+        {Tex->FallbackPointer, Address, ir.CreateTrunc(Tex->FallbackFormat, ir.getInt32Ty()), StoreVal}
+    );
+    ir.CreateBr(MergeBB);
+    ir.SetInsertPoint(MergeBB);
+    return;
+  }
 
   air.CreateWrite(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
 }
@@ -2443,6 +2561,30 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
     switch (Tex->Logical) {
     case Texture::texture_buffer:
       Address = LoadOperand(atomic.dst_address, kMaskComponentX);
+      if (Tex->FallbackPointer &&
+          (Tex->Texture.sample_type == Texture::sample_uint || Tex->Texture.sample_type == Texture::sample_int)) {
+        auto *InBounds = ir.CreateICmpULT(Address, DecodeTextureBufferElement(Tex->Metadata));
+        auto *ElemIdx = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
+        auto *BasePtr = ir.CreateIntToPtr(Tex->FallbackPointer, air.getIntTy()->getPointerTo(1));
+        auto *Ptr = ir.CreateGEP(air.getIntTy(), BasePtr, {ElemIdx});
+        auto *SrcVec = LoadOperand(atomic.src, kMaskAll);
+        auto *Val = ir.CreateExtractElement(SrcVec, 0ull);
+        auto *Fn = ir.GetInsertBlock()->getParent();
+        auto *OkBB = llvm::BasicBlock::Create(air.getContext(), "dxbc_tb_atomic.ok", Fn);
+        auto *MergeBB = llvm::BasicBlock::Create(air.getContext(), "dxbc_tb_atomic.merge", Fn);
+        auto *EntryBB = ir.GetInsertBlock();
+        ir.CreateCondBr(InBounds, OkBB, MergeBB);
+        ir.SetInsertPoint(OkBB);
+        auto *Old = air.CreateAtomicRMW(Op, Ptr, Val);
+        ir.CreateBr(MergeBB);
+        ir.SetInsertPoint(MergeBB);
+        auto *Phi = ir.CreatePHI(Val->getType(), 2);
+        Phi->addIncoming(llvm::ConstantInt::getNullValue(Val->getType()), EntryBB);
+        Phi->addIncoming(Old, OkBB);
+        auto *ResVec = ir.CreateInsertElement(llvm::ConstantInt::getNullValue(SrcVec->getType()), Phi, 0ull);
+        StoreOperand(atomic.dst_original, ResVec);
+        return;
+      }
       OOB = ir.CreateICmpUGE(Address, DecodeTextureBufferElement(Tex->Metadata));
       Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
       break;

@@ -104,11 +104,13 @@ parse_signature(MetadataReader r) {
 
 Expected<Resource>
 parse_resource(MetadataReader r, ResourceClass resource_class) {
-  auto res = r.slice(0, 6).asMappedTuple<uint32_t, Ignore, Ignore, uint32_t, uint32_t, uint32_t>(
-      [resource_class](uint32_t id, Ignore, Ignore, uint32_t space, uint32_t lower_bound, uint32_t range_size) {
+  auto res = r.slice(0, 6).asMappedTuple<uint32_t, const llvm::Value *, Ignore, uint32_t, uint32_t, uint32_t>(
+      [resource_class](uint32_t id, const llvm::Value *sym, Ignore, uint32_t space, uint32_t lower_bound,
+                       uint32_t range_size) {
         Resource out;
         out.resource_class = resource_class;
         out.id = id;
+        out.symbol = sym;
         out.space = space;
         out.lower_bound = lower_bound;
         out.range_size = range_size;
@@ -291,6 +293,16 @@ parse_property(EntryPropertyTag tag, MetadataReader r) {
     property.ds_state = *state;
     break;
   }
+  case EntryPropertyTag::AutoBindingSpace:
+  case EntryPropertyTag::RayPayloadSize:
+  case EntryPropertyTag::RayAttribSize:
+  case EntryPropertyTag::ShaderKind: {
+    auto v = r.asUint();
+    if (!v)
+      return v.takeError();
+    property.u32_val = *v;
+    break;
+  }
   default:
     break;
   }
@@ -321,10 +333,17 @@ Expected<EntryPoint>
 parse_entry_point(MetadataReader r) {
   r = r.assertOperandCount(5);
   EntryPoint ep;
-  auto function = r.operand(0).asFunction();
-  if (!function)
-    return function.takeError();
-  ep.function = *function;
+  if (!r.operand(0).isNull()) {
+    auto function = r.operand(0).asFunction();
+    if (!function)
+      return function.takeError();
+    ep.function = *function;
+  }
+  if (!r.operand(1).isNull()) {
+    auto nm = r.operand(1).asString();
+    if (nm)
+      ep.name = *nm;
+  }
 
   MetadataReader signatures = r.operand(2);
   if (!signatures.isNull()) {
@@ -362,8 +381,37 @@ parse_entry_point(MetadataReader r) {
       if (!tag)
         return tag.takeError();
       auto property = parse_property(static_cast<EntryPropertyTag>(*tag), props.operand(i + 1));
-      if (!property)
-        return property.takeError();
+      if (!property) {
+        /* newer DXC wraps some values in tuples (e.g. AutoBindingSpace as !{i32 0} in libraries); the stage
+           properties the converter relies on must parse, others are skipped */
+        switch (static_cast<EntryPropertyTag>(*tag)) {
+        case EntryPropertyTag::NumThreads:
+        case EntryPropertyTag::GSState:
+        case EntryPropertyTag::HSState:
+        case EntryPropertyTag::DSState:
+        case EntryPropertyTag::ShaderKind:
+          return property.takeError();
+        default:
+          llvm::consumeError(property.takeError());
+          continue;
+        }
+      }
+      switch (property->tag) {
+      case EntryPropertyTag::ShaderKind:
+        ep.shader_kind = property->u32_val;
+        break;
+      case EntryPropertyTag::RayPayloadSize:
+        ep.payload_size = property->u32_val;
+        break;
+      case EntryPropertyTag::RayAttribSize:
+        ep.attrib_size = property->u32_val;
+        break;
+      case EntryPropertyTag::AutoBindingSpace:
+        ep.auto_binding_space = property->u32_val;
+        break;
+      default:
+        break;
+      }
       ep.properties.push_back(std::move(*property));
     }
   }

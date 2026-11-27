@@ -175,7 +175,12 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
   }
   // unreachable
   return llvm::Error::success();
-};
+}
+
+void
+IOHelper::SetRaytracingVATableArg(uint32_t FromFunctionArgumentIndex) {
+  io.rt_va_table = function->getArg(FromFunctionArgumentIndex);
+}
 
 llvm::Error
 IOHelper::InitializeInterpolatedInput(
@@ -207,13 +212,22 @@ IOHelper::InitializeInterpolatedInput(
   case air::Interpolation::flat:
     return llvm::make_error<UnsupportedFeature>("unexpected interpolant mode: flat");
   }
+  if (interpolated_val->getType()->getScalarType()->isHalfTy()) {
+    /* half interpolant: same register convention as InitializeInput (half bits in an int lane) */
+    auto *vec_ty = llvm::cast<llvm::FixedVectorType>(interpolated_val->getType());
+    auto *bits = ir.CreateZExt(
+        ir.CreateBitCast(interpolated_val, llvm::FixedVectorType::get(ir.getInt16Ty(), vec_ty->getNumElements())),
+        air.getIntTy(vec_ty->getNumElements())
+    );
+    return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), bits, mask);
+  }
   return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), interpolated_val, mask);
 }
 
 llvm::Error
 IOHelper::PullVertexInput(
     uint32_t vbuf_table_arg_index, uint32_t to_reg_unused, uint32_t mask, SM50_IA_INPUT_ELEMENT element_info,
-    uint32_t slot_mask
+    uint32_t slot_mask, bool store_as_half
 ) {
   auto &builder = ir;
   llvm::Value *index;             // uint
@@ -250,7 +264,13 @@ IOHelper::PullVertexInput(
       builder.CreateAdd(builder.CreateMul(stride, index), builder.getInt32(element_info.aligned_byte_offset));
   air::VertexPuller puller(air, *function->getParent());
   auto vec4 = puller.PullVec4((air::MTLVertexFormat)element_info.format, base_addr, byte_offset);
-  if (vec4->getType() == types._float4) {
+  if (vec4->getType() == types._float4 && store_as_half) {
+    /* 16-bit float input (DXIL half / min16float): the shader reads the register as half bits
+     * in the low 16 bits of an int lane, the convention used between stages (InitializeInput). */
+    auto *half4 = builder.CreateFPTrunc(vec4, types._half4);
+    auto *bits = builder.CreateZExt(builder.CreateBitCast(half4, types._short4), types._int4);
+    return StoreAtVec4ArrayMasked(io.input.ptr_int4, builder.getInt32(element_info.reg), bits, mask);
+  } else if (vec4->getType() == types._float4) {
     return StoreAtVec4ArrayMasked(io.input.ptr_float4, builder.getInt32(element_info.reg), vec4, mask);
   } else if (vec4->getType() == types._int4) {
     return StoreAtVec4ArrayMasked(io.input.ptr_int4, builder.getInt32(element_info.reg), vec4, mask);
@@ -332,6 +352,35 @@ llvm::Value *
 IOHelper::PopulateOutputFixUnorm(uint32_t from_reg, uint32_t mask, llvm::Value *StructRet, uint32_t to_element) {
   auto fvec4 = LoadFromArrayAt(io.output.ptr_float4, air.getInt(from_reg));
   auto fixed = ir.CreateFSub(fvec4, GetFloat4Splat(1.0f / 127500.0f) /* magic delta ?! */);
+  return ir.CreateInsertValue(StructRet, fixed, {to_element});
+}
+
+llvm::Value *
+IOHelper::PopulateOutputClampFloat(
+    uint32_t from_reg, uint32_t mask, llvm::Value *StructRet, uint32_t to_element, const float max_value[4]
+) {
+  auto desired_type = function->getReturnType()->getStructElementType(to_element);
+  auto fvec4 = LoadFromArrayAt(io.output.ptr_float4, air.getInt(from_reg));
+  llvm::IRBuilder<>::FastMathFlagGuard guard(ir);
+  ir.setFastMathFlags(llvm::FastMathFlags());
+  auto *max = llvm::ConstantVector::get(
+      {air.getFloat(max_value[0]), air.getFloat(max_value[1]), air.getFloat(max_value[2]), air.getFloat(max_value[3])}
+  );
+  auto *neg_max = llvm::ConstantExpr::getFNeg(max);
+  auto *inf = GetFloat4Splat(INFINITY);
+  auto *neg_inf = GetFloat4Splat(-INFINITY);
+  /* ordered compares: NaN and +-INF pass through unchanged */
+  auto *over = ir.CreateAnd(ir.CreateFCmpOGT(fvec4, max), ir.CreateFCmpONE(fvec4, inf));
+  auto *under = ir.CreateAnd(ir.CreateFCmpOLT(fvec4, neg_max), ir.CreateFCmpONE(fvec4, neg_inf));
+  llvm::Value *fixed = ir.CreateSelect(over, max, ir.CreateSelect(under, neg_max, fvec4));
+  if (auto *vector = llvm::dyn_cast<llvm::FixedVectorType>(desired_type); vector && vector->getNumElements() != 4) {
+    llvm::SmallVector<int, 4> indices;
+    for (unsigned i = 0; i < vector->getNumElements(); i++)
+      indices.push_back(mask & (1 << i) ? (int)i : llvm::UndefMaskElem);
+    fixed = ir.CreateShuffleVector(fixed, indices);
+  } else if (!desired_type->isVectorTy()) {
+    fixed = ir.CreateExtractElement(fixed, (uint64_t)0);
+  }
   return ir.CreateInsertValue(StructRet, fixed, {to_element});
 }
 

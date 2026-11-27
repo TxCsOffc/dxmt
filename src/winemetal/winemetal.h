@@ -685,6 +685,12 @@ struct WMTStencilAttachmentInfo {
   uint8_t clear_stencil;
 };
 
+struct WMTSampleBufferAttachmentInfo {
+  obj_handle_t sample_buffer;
+  uint64_t start_of_encoder_sample_index;
+  uint64_t end_of_encoder_sample_index;
+};
+
 struct WMTRenderPassInfo {
   struct WMTColorAttachmentInfo colors[8];
   struct WMTDepthAttachmentInfo depth;
@@ -1069,6 +1075,7 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandUpdateFence,
   WMTComputeCommandMemoryBarrier,
   WMTComputeCommandExecuteCommandsInBuffer,
+  WMTComputeCommandSetVisibleFunctionTable,
 };
 
 struct wmtcmd_compute_nop {
@@ -1175,6 +1182,14 @@ struct wmtcmd_compute_executecommands {
   obj_handle_t indirect_command_buffer;
   uint32_t location;
   uint32_t length;
+};
+
+struct wmtcmd_compute_setvisiblefunctiontable {
+  enum WMTComputeCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t table;
+  uint8_t index;
 };
 
 WINEMETAL_API void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
@@ -1764,6 +1779,120 @@ WINEMETAL_API bool MTLDevice_supportsFXSpatialScaler(obj_handle_t device);
 
 WINEMETAL_API bool MTLDevice_supportsFXTemporalScaler(obj_handle_t device);
 
+/* MetalFX frame interpolation (DLSS Frame Generation) */
+struct WMTFXFrameInterpolatorInfo {
+  enum WMTPixelFormat color_format;
+  enum WMTPixelFormat output_format;
+  enum WMTPixelFormat depth_format;
+  enum WMTPixelFormat motion_format;
+  enum WMTPixelFormat ui_format; /* WMTPixelFormatInvalid: no UI texture */
+  uint32_t input_width;
+  uint32_t input_height;
+  uint32_t output_width;
+  uint32_t output_height;
+};
+
+struct WMTFXFrameInterpolatorProps {
+  obj_handle_t color;
+  obj_handle_t depth;
+  obj_handle_t motion;
+  obj_handle_t output;
+  obj_handle_t ui;
+  obj_handle_t fence;
+  float motion_vector_scale_x;
+  float motion_vector_scale_y;
+  float jitter_offset_x;
+  float jitter_offset_y;
+  float delta_time;
+  float near_plane;
+  float far_plane;
+  float field_of_view; /* degrees */
+  float aspect_ratio;
+  bool ui_composited;
+  bool depth_reversed;
+  bool reset;
+  obj_handle_t prev_color;
+  uint32_t content_width;
+  uint32_t content_height;
+  uint32_t depth_offset_x;
+  uint32_t depth_offset_y;
+  uint32_t motion_offset_x;
+  uint32_t motion_offset_y;
+  uint32_t output_offset_x;
+  uint32_t output_offset_y;
+  bool has_camera_matrices;
+  float world_to_view[16];
+  float view_to_clip[16];
+};
+
+WINEMETAL_API bool MTLDevice_supportsFXFrameInterpolator(obj_handle_t device);
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newFrameInterpolator(obj_handle_t device, const struct WMTFXFrameInterpolatorInfo *info);
+
+WINEMETAL_API void MTLCommandBuffer_encodeFrameInterpolation(
+    obj_handle_t cmdbuf, obj_handle_t interpolator, const struct WMTFXFrameInterpolatorProps *props
+);
+
+/* MetalFX temporal denoised scaler (DLSS Ray Reconstruction) */
+struct WMTFXTemporalDenoisedScalerInfo {
+  enum WMTPixelFormat color_format;
+  enum WMTPixelFormat output_format;
+  enum WMTPixelFormat depth_format;
+  enum WMTPixelFormat motion_format;
+  enum WMTPixelFormat diffuse_albedo_format;
+  enum WMTPixelFormat specular_albedo_format;
+  enum WMTPixelFormat normal_format;
+  enum WMTPixelFormat roughness_format;
+  enum WMTPixelFormat specular_hit_distance_format;
+  enum WMTPixelFormat reactive_mask_format;
+  uint32_t input_width;
+  uint32_t input_height;
+  uint32_t output_width;
+  uint32_t output_height;
+  float input_content_min_scale;
+  float input_content_max_scale;
+  bool auto_exposure;
+  bool input_content_properties_enabled;
+  bool requires_synchronous_initialization;
+};
+
+struct WMTFXTemporalDenoisedScalerProps {
+  obj_handle_t color;
+  obj_handle_t output;
+  obj_handle_t depth;
+  obj_handle_t motion;
+  obj_handle_t exposure;
+  obj_handle_t diffuse_albedo;
+  obj_handle_t specular_albedo;
+  obj_handle_t normal;
+  obj_handle_t roughness;
+  obj_handle_t specular_hit_distance;
+  obj_handle_t reactive_mask;
+  obj_handle_t fence;
+  uint32_t input_content_width;
+  uint32_t input_content_height;
+  bool reset;
+  bool depth_reversed;
+  float motion_vector_scale_x;
+  float motion_vector_scale_y;
+  float jitter_offset_x;
+  float jitter_offset_y;
+  float pre_exposure;
+  bool has_camera_matrices;
+  float world_to_view[16];
+  float view_to_clip[16];
+};
+
+WINEMETAL_API bool MTLDevice_supportsFXTemporalDenoisedScaler(obj_handle_t device);
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newTemporalDenoisedScaler(obj_handle_t device, const struct WMTFXTemporalDenoisedScalerInfo *info);
+
+WINEMETAL_API void MTLCommandBuffer_encodeTemporalDenoisedScale(
+    obj_handle_t cmdbuf, obj_handle_t scaler, const struct WMTFXTemporalDenoisedScalerProps *props
+);
+
 struct WMTLayerProps {
   obj_handle_t device;
   double contents_scale;
@@ -1827,6 +1956,15 @@ struct WMTDisplayDescription {
 };
 
 WINEMETAL_API void WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc);
+
+/* vertical blank timing of a display, times in QueryPerformanceCounter units (100 ns, mach_continuous_time) */
+struct WMTDisplayVBlankInfo {
+  uint64_t refresh_count;   /* vertical blanks since the display link started */
+  uint64_t last_vblank_qpc; /* time of the latest vertical blank */
+  uint64_t period_qpc;      /* refresh period */
+};
+/* wait != 0: block until the next vertical blank, then report it */
+WINEMETAL_API bool WMTDisplayVBlank(uint32_t display_id, bool wait, struct WMTDisplayVBlankInfo *info);
 
 struct WMTEDRValue {
   float maximum_edr_color_component_value;
@@ -2011,15 +2149,14 @@ WINEMETAL_API void MTLCounterSampleBuffer_resolveCounterRange(
     obj_handle_t sample_buffer, uint32_t start, uint32_t len, void *data_out, uint64_t data_length
 );
 
-struct WMTSampleBufferAttachmentInfo {
-  obj_handle_t sample_buffer;
-  uint64_t start_of_encoder_sample_index;
-  uint64_t end_of_encoder_sample_index;
-};
-
 WINEMETAL_API obj_handle_t MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(
     obj_handle_t cmdbuf, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
     uint64_t num_sample_buffer_attachments
+);
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments, bool concurrent
 );
 
 enum WMTCommandBufferProperty : uint32_t {
@@ -2147,5 +2284,292 @@ WINEMETAL_API void MTLTexture_getBytes(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
+
+enum WMTSparseTextureMappingMode : uint32_t {
+  WMTSparseTextureMappingModeMap = 0,
+  WMTSparseTextureMappingModeUnmap = 1,
+};
+
+struct WMTUpdateSparseTextureMappingOp {
+  enum WMTSparseTextureMappingMode mode;
+  uint32_t level;
+  uint32_t slice;
+  uint32_t reserved;
+  struct WMTOrigin origin;
+  struct WMTSize size;
+  uint64_t heap_offset;
+};
+
+STATIC_ASSERT(sizeof(struct WMTUpdateSparseTextureMappingOp) == 72);
+
+struct WMTCopySparseTextureMappingOp {
+  struct WMTOrigin src_origin;
+  struct WMTSize src_size;
+  uint32_t src_level;
+  uint32_t src_slice;
+  uint32_t dst_level;
+  uint32_t dst_slice;
+  struct WMTOrigin dst_origin;
+};
+
+STATIC_ASSERT(sizeof(struct WMTCopySparseTextureMappingOp) == 88);
+
+struct WMTUpdateSparseBufferMappingOp {
+  enum WMTSparseTextureMappingMode mode;
+  uint32_t reserved;
+  uint64_t buffer_tile_offset;
+  uint64_t tile_count;
+  uint64_t heap_offset;
+};
+
+STATIC_ASSERT(sizeof(struct WMTUpdateSparseBufferMappingOp) == 32);
+
+struct WMTCopySparseBufferMappingOp {
+  uint64_t src_tile_offset;
+  uint64_t tile_count;
+  uint64_t dst_tile_offset;
+};
+
+STATIC_ASSERT(sizeof(struct WMTCopySparseBufferMappingOp) == 24);
+
+WINEMETAL_API bool MTLDevice_supportsPlacementSparse(obj_handle_t device);
+
+WINEMETAL_API struct WMTSize MTLDevice_sparseTileSize(
+    obj_handle_t device, enum WMTTextureType texture_type, enum WMTPixelFormat pixel_format, uint32_t sample_count,
+    enum WMTSparsePageSize page_size
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newPlacementSparseTexture(
+    obj_handle_t device, struct WMTTextureInfo *info, enum WMTSparsePageSize page_size,
+    uint32_t *out_first_mip_in_tail, uint64_t *out_tail_size_in_bytes
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newPlacementSparseBuffer(
+    obj_handle_t device, struct WMTBufferInfo *info, enum WMTSparsePageSize page_size
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newMTL4CommandQueue(obj_handle_t device);
+
+WINEMETAL_API void MTL4CommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set);
+
+WINEMETAL_API void MTL4CommandQueue_waitForEvent(obj_handle_t queue, obj_handle_t event, uint64_t value);
+
+WINEMETAL_API void MTL4CommandQueue_signalEvent(obj_handle_t queue, obj_handle_t event, uint64_t value);
+
+WINEMETAL_API void MTL4CommandQueue_updateTextureMappings(
+    obj_handle_t queue, obj_handle_t texture, obj_handle_t heap, const struct WMTUpdateSparseTextureMappingOp *ops,
+    uint32_t count
+);
+
+WINEMETAL_API void MTL4CommandQueue_copyTextureMappings(
+    obj_handle_t queue, obj_handle_t src_texture, obj_handle_t dst_texture,
+    const struct WMTCopySparseTextureMappingOp *ops, uint32_t count
+);
+
+WINEMETAL_API void MTL4CommandQueue_updateBufferMappings(
+    obj_handle_t queue, obj_handle_t buffer, obj_handle_t heap, const struct WMTUpdateSparseBufferMappingOp *ops,
+    uint32_t count
+);
+
+struct WMTSamplePosition {
+  float x, y; /* [0, 1) within the pixel, 0.5 is the center */
+};
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoderWithSamplePositions(
+    obj_handle_t cmdbuf, struct WMTRenderPassInfo *info, const struct WMTSamplePosition *positions, uint32_t count
+);
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, struct WMTRenderPassInfo *info, const struct WMTSamplePosition *positions, uint32_t count,
+    const struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments, uint64_t num_sample_buffer_attachments
+);
+
+WINEMETAL_API void MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *cpu_timestamp, uint64_t *gpu_timestamp);
+
+WINEMETAL_API void MTL4CommandQueue_copyBufferMappings(
+    obj_handle_t queue, obj_handle_t src_buffer, obj_handle_t dst_buffer,
+    const struct WMTCopySparseBufferMappingOp *ops, uint32_t count
+);
+
+enum WMTAccelerationStructureUsage : uint32_t {
+  WMTAccelerationStructureUsageNone = 0,
+  WMTAccelerationStructureUsageRefit = 1 << 0,
+  WMTAccelerationStructureUsagePreferFastBuild = 1 << 1,
+  WMTAccelerationStructureUsageExtendedLimits = 1 << 2,
+};
+
+enum WMTASGeometryType : uint8_t {
+  WMTASGeometryTypeTriangle = 0,
+  WMTASGeometryTypeBoundingBox = 1,
+};
+
+struct WMTASGeometryDesc {
+  enum WMTASGeometryType type;
+  uint8_t opaque;
+  uint8_t allow_duplicate_intersection_invocation;
+  uint8_t pad0;
+  enum WMTIndexType index_type;
+  uint8_t pad1[3];
+  enum WMTAttributeFormat vertex_format;
+  uint32_t vertex_stride;
+  uint32_t aabb_stride;
+  uint32_t count; /* triangle_count or aabb_count */
+  obj_handle_t vertex_or_aabb_buffer;
+  uint64_t vertex_or_aabb_offset;
+  obj_handle_t index_buffer;
+  uint64_t index_offset;
+  obj_handle_t transform_buffer;
+  uint64_t transform_offset;
+};
+
+struct WMTASBuildDesc {
+  uint8_t is_instance; /* 0 = Primitive (BLAS), 1 = IndirectInstance (TLAS) */
+  uint8_t pad0[3];
+  uint32_t usage; /* WMTAccelerationStructureUsage */
+  /* Primitive (BLAS) */
+  struct WMTConstMemoryPointer geometries; /* const struct WMTASGeometryDesc * */
+  uint32_t num_geometries;
+  /* IndirectInstance (TLAS) */
+  uint32_t max_instance_count;
+  obj_handle_t instance_descriptor_buffer;
+  uint64_t instance_descriptor_offset;
+  obj_handle_t instance_count_buffer;
+  uint64_t instance_count_offset;
+};
+
+struct WMTAccelerationStructureSizes {
+  uint64_t acceleration_structure_size;
+  uint64_t build_scratch_buffer_size;
+  uint64_t refit_scratch_buffer_size;
+};
+
+enum WMTASCommandType : uint16_t {
+  WMTASCommandNop = 0,
+  WMTASCommandBuild,
+  WMTASCommandRefit,
+  WMTASCommandCopy,
+  WMTASCommandCopyAndCompact,
+  WMTASCommandWriteCompactedSize,
+  WMTASCommandWaitForFence,
+  WMTASCommandUpdateFence,
+  WMTASCommandUseResource,
+};
+
+struct wmtcmd_as_nop {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+};
+
+struct wmtcmd_as_build {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t as;
+  struct WMTConstMemoryPointer desc; /* const struct WMTASBuildDesc * */
+  obj_handle_t scratch_buffer;
+  uint64_t scratch_offset;
+};
+
+struct wmtcmd_as_refit {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t src_as;
+  obj_handle_t dst_as;
+  struct WMTConstMemoryPointer desc; /* const struct WMTASBuildDesc * */
+  obj_handle_t scratch_buffer;
+  uint64_t scratch_offset;
+  uint32_t refit_options; /* 1=vertex_data, 2=per_primitive_data, 3=both */
+};
+
+struct wmtcmd_as_copy {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t src_as;
+  obj_handle_t dst_as;
+};
+
+struct wmtcmd_as_write_compacted_size {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t as;
+  obj_handle_t buffer;
+  uint64_t offset;
+};
+
+struct wmtcmd_as_fence_op {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t fence;
+};
+
+struct wmtcmd_as_useresource {
+  enum WMTASCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t resource;
+  enum WMTResourceUsage usage;
+};
+
+struct WMTLinkedComputePipelineInfo {
+  obj_handle_t compute_function;
+  struct WMTConstMemoryPointer linked_functions; /* const obj_handle_t * */
+  uint32_t num_linked_functions;
+  uint32_t max_call_stack_depth;
+  bool support_indirect_command_buffers;
+  bool support_adding_binary_functions;
+  bool tgsize_is_multiple_of_sgwidth;
+  uint32_t immutable_buffers;
+  struct WMTConstMemoryPointer private_functions; /* const obj_handle_t *: linked statically, called directly */
+  uint32_t num_private_functions;
+};
+
+WINEMETAL_API bool MTLDevice_supportsRaytracing(obj_handle_t device);
+
+WINEMETAL_API void MTLDevice_accelerationStructureSizes(
+    obj_handle_t device, const struct WMTASBuildDesc *desc, struct WMTAccelerationStructureSizes *out_sizes
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newAccelerationStructure(obj_handle_t device, uint64_t size);
+
+WINEMETAL_API uint64_t MTLAccelerationStructure_gpuResourceID(obj_handle_t as);
+
+WINEMETAL_API uint64_t MTLAccelerationStructure_size(obj_handle_t as);
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_accelerationStructureCommandEncoder(obj_handle_t cmdbuf);
+
+WINEMETAL_API void MTLAccelerationStructureCommandEncoder_encodeCommands(
+    obj_handle_t encoder, const struct wmtcmd_base *cmd_head
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newComputePipelineStateWithLinkedFunctions(
+    obj_handle_t device, const struct WMTLinkedComputePipelineInfo *info, obj_handle_t *err_out
+);
+
+WINEMETAL_API obj_handle_t MTLComputePipelineState_newVisibleFunctionTable(
+    obj_handle_t pso, uint64_t function_count
+);
+
+WINEMETAL_API obj_handle_t MTLComputePipelineState_functionHandleWithFunction(
+    obj_handle_t pso, obj_handle_t function
+);
+
+WINEMETAL_API void MTLVisibleFunctionTable_setFunction(
+    obj_handle_t table, obj_handle_t fn_handle, uint64_t index
+);
+
+WINEMETAL_API uint64_t MTLVisibleFunctionTable_gpuResourceID(obj_handle_t table);
+
+WINEMETAL_API obj_handle_t MTLComputePipelineState_newIntersectionFunctionTable(obj_handle_t pso, uint64_t function_count);
+
+WINEMETAL_API void MTLIntersectionFunctionTable_setFunction(obj_handle_t table, obj_handle_t fn_handle, uint64_t index);
+
+WINEMETAL_API uint64_t MTLIntersectionFunctionTable_gpuResourceID(obj_handle_t table);
+
+WINEMETAL_API uint64_t MTLComputePipelineState_maxTotalThreadsPerThreadgroup(obj_handle_t pso);
 
 #endif

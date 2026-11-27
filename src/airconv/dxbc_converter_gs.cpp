@@ -545,7 +545,10 @@ convert_dxbc_vertex_for_geometry_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  bool is_triadj_strip = is_strip && pGeometryStage->gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
+  auto gs_input_primitive = pGeometryStage ? pGeometryStage->gs_input_primitive : microsoft::D3D10_SB_PRIMITIVE_TRIANGLE;
+  uint32_t gs_instance_count = pGeometryStage ? pGeometryStage->gs_instance_count : 1u;
+
+  bool is_triadj_strip = is_strip && gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
   bool is_indexed_draw = ia_layout && ia_layout->index_buffer_format > 0;
   bool is_dyanmic_ib = is_indexed_draw && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_DYNAMIC;
 
@@ -651,7 +654,7 @@ convert_dxbc_vertex_for_geometry_shader(
   resource_map.input_element_count = max_input_register;
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
-      get_vertex_primitive_count_in_warp(pGeometryStage->gs_input_primitive, is_strip);
+      get_vertex_primitive_count_in_warp(gs_input_primitive, is_strip);
 
   auto payload_output_ptr = builder.CreateConstInBoundsGEP1_32(
       types._int, payload, 4
@@ -879,8 +882,8 @@ convert_dxbc_vertex_for_geometry_shader(
     pvalue primitive_valid_result = builder.getInt1(1);
     uint32_t primitive_vertices_mask = 0;
     // TODO: check primitive is valid
-    if (is_strip && pGeometryStage->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT) {
-      switch (pGeometryStage->gs_input_primitive) {
+    if (is_strip && gs_input_primitive != D3D10_SB_PRIMITIVE_POINT) {
+      switch (gs_input_primitive) {
       case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
         primitive_vertices_mask = 0b111 << primitive_id;
         break;
@@ -906,7 +909,7 @@ convert_dxbc_vertex_for_geometry_shader(
       }
       default:
         return llvm::make_error<UnsupportedFeature>(std::format(
-            "unhandled geometry shader input primitive strip: {}", (uint32_t)pGeometryStage->gs_input_primitive
+            "unhandled geometry shader input primitive strip: {}", (uint32_t)gs_input_primitive
         ));
       }
     } else {
@@ -932,7 +935,7 @@ convert_dxbc_vertex_for_geometry_shader(
 
   builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
 
-  air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, pGeometryStage->gs_instance_count, 1));
+  air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, gs_instance_count, 1));
 
   builder.CreateBr(return_);
 
@@ -943,5 +946,256 @@ convert_dxbc_vertex_for_geometry_shader(
   module.getOrInsertNamedMetadata("air.object")->addOperand(function_metadata);
   return llvm::Error::success();
 };
+
+llvm::Error
+convert_conservative_mesh_shader(
+    const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
+    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+) {
+  bool is_strip = false;
+  SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
+  if (args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data)) {
+    is_strip = pso_data->strip_topology;
+  }
+  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+  SM50_SHADER_FLAG shader_flags = {};
+  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
+    metal_version = sm50_common->metal_version;
+    shader_flags = sm50_common->flags;
+  }
+
+  air::FunctionSignatureBuilder func_signature;
+  air::AirType types(context);
+
+  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
+  uint32_t mesh_idx = func_signature.DefineInput(air::InputMesh{3, 1, air::MeshOutputTopology::Triangle});
+  uint32_t tg_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
+  uint32_t vp_buf_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = 16,
+      .location_index = 28,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::constant,
+      .type = air::msl_float4,
+      .arg_name = "vp_info",
+      .raster_order_group = {}
+  });
+
+  struct OutAttr {
+    uint32_t reg;
+    uint32_t data_idx;
+    air::MSLScalerOrVectorType type;
+  };
+  std::vector<OutAttr> attrs;
+  uint32_t pos_reg = ~0u;
+  uint32_t rt_array_reg = ~0u;
+  uint32_t vp_array_reg = ~0u;
+  uint32_t next_data_idx = 0;
+
+  auto to_type = [](RegisterComponentType t) -> air::MSLScalerOrVectorType {
+    switch (t) {
+    case RegisterComponentType::Uint: return air::msl_uint4;
+    case RegisterComponentType::Int:  return air::msl_int4;
+    default:                          return air::msl_float4;
+    }
+  };
+
+  if (pVertexStage->dxil) {
+    for (const auto &element : pVertexStage->dxil_entry.outputs) {
+      if (element.start_row < 0 || element.start_col < 0)
+        continue;
+      uint32_t reg = (uint32_t)element.start_row;
+      switch (element.semantic_kind) {
+      case dxil::SemanticKind::Position:
+        pos_reg = reg;
+        func_signature.DefineMeshVertexOutput(air::OutputPosition{.type = air::msl_float4});
+        break;
+      case dxil::SemanticKind::Arbitrary: {
+        air::MSLScalerOrVectorType ty = air::msl_float4;
+        switch (element.component_type) {
+        case dxil::ComponentType::I32: ty = air::msl_int4; break;
+        case dxil::ComponentType::U32: ty = air::msl_uint4; break;
+        case dxil::ComponentType::F16: ty = air::msl_half4; break;
+        case dxil::ComponentType::I16: ty = air::msl_short4; break;
+        case dxil::ComponentType::U16: ty = air::msl_ushort4; break;
+        default: ty = air::msl_float4; break;
+        }
+        for (unsigned row = 0; row < element.rows; row++) {
+          if (row >= element.semantic_indices.size())
+            continue;
+          std::string uname = element.name + std::to_string(element.semantic_indices[row]);
+          uint32_t didx = next_data_idx++;
+          func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = uname, .type = ty, .index = didx});
+          attrs.push_back({reg + row, didx, ty});
+        }
+        break;
+      }
+      case dxil::SemanticKind::RenderTargetArrayIndex:
+        rt_array_reg = reg;
+        func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
+        break;
+      case dxil::SemanticKind::ViewPortArrayIndex:
+        vp_array_reg = reg;
+        func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
+        break;
+      default:
+        break;
+      }
+    }
+  } else {
+    for (const auto &sig : pVertexStage->output_signature) {
+      if (sig.mask() == 0)
+        continue;
+      switch (sig.systemValue()) {
+      case D3D10_SB_NAME_POSITION:
+        pos_reg = sig.reg();
+        func_signature.DefineMeshVertexOutput(air::OutputPosition{.type = air::msl_float4});
+        break;
+      case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
+        rt_array_reg = sig.reg();
+        func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
+        break;
+      case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+        vp_array_reg = sig.reg();
+        func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
+        break;
+      case D3D10_SB_NAME_CLIP_DISTANCE:
+      case D3D10_SB_NAME_CULL_DISTANCE:
+        break;
+      default: {
+        auto ty = to_type(sig.componentType());
+        uint32_t didx = next_data_idx++;
+        func_signature.DefineMeshVertexOutput(
+            air::OutputMeshData{.user = sig.consistentAttributeName(), .type = ty, .index = didx}
+        );
+        attrs.push_back({sig.reg(), didx, ty});
+        break;
+      }
+      }
+    }
+  }
+
+  if (!pVertexStage->clip_distance_scalars.empty()) {
+    func_signature.DefineMeshVertexOutput(air::OutputClipDistance{.count = pVertexStage->clip_distance_scalars.size()});
+  }
+
+  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
+
+  auto *entry_bb = llvm::BasicBlock::Create(context, "entry", function);
+  auto *empty_bb = llvm::BasicBlock::Create(context, "empty", function);
+  auto *emit_bb = llvm::BasicBlock::Create(context, "emit", function);
+  llvm::IRBuilder<> builder(entry_bb);
+  llvm::raw_null_ostream nulldbg{};
+  llvm::air::AIRBuilder air(
+      {.sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+       .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA)},
+      builder, nulldbg
+  );
+  setup_metal_version(module, metal_version);
+
+  auto *mesh_ptr = function->getArg(mesh_idx);
+  (void)mesh_ptr;
+  auto *payload = function->getArg(payload_idx);
+  auto *tg_id = function->getArg(tg_idx);
+  auto *prim_id = builder.CreateExtractElement(tg_id, (uint64_t)0);
+
+  auto *valid_mask = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
+  auto *prim_bit = builder.CreateAnd(builder.CreateLShr(valid_mask, prim_id), builder.getInt32(1));
+  builder.CreateCondBr(builder.CreateICmpNE(prim_bit, builder.getInt32(0)), emit_bb, empty_bb);
+
+  builder.SetInsertPoint(empty_bb);
+  air.CreateSetMeshPrimitiveCount(builder.getInt32(0));
+  builder.CreateRetVoid();
+
+  builder.SetInsertPoint(emit_bb);
+  uint32_t max_reg = std::max(1u, pVertexStage->max_output_register);
+  auto *payload_verts_base = builder.CreateConstInBoundsGEP1_32(types._int, payload, 4);
+  auto *verts_arr_f4_ty = llvm::ArrayType::get(types._float4, max_reg);
+  auto *verts_arr_i4_ty = llvm::ArrayType::get(types._int4, max_reg);
+  auto *verts_f4 = builder.CreateBitCast(
+      payload_verts_base, verts_arr_f4_ty->getPointerTo((uint32_t)air::AddressSpace::object_data)
+  );
+  auto *verts_i4 = builder.CreateBitCast(
+      payload_verts_base, verts_arr_i4_ty->getPointerTo((uint32_t)air::AddressSpace::object_data)
+  );
+
+  llvm::Value *vidx[3];
+  if (is_strip) {
+    auto *odd = builder.CreateAnd(prim_id, builder.getInt32(1));
+    vidx[0] = prim_id;
+    vidx[1] = builder.CreateAdd(prim_id, builder.CreateAdd(builder.getInt32(1), odd));
+    vidx[2] = builder.CreateAdd(prim_id, builder.CreateSub(builder.getInt32(2), odd));
+  } else {
+    auto *base = builder.CreateMul(prim_id, builder.getInt32(3));
+    vidx[0] = base;
+    vidx[1] = builder.CreateAdd(base, builder.getInt32(1));
+    vidx[2] = builder.CreateAdd(base, builder.getInt32(2));
+  }
+
+  auto load_f4 = [&](llvm::Value *v, uint32_t r) {
+    return builder.CreateLoad(types._float4, builder.CreateGEP(verts_arr_f4_ty, verts_f4, {v, builder.getInt32(r)}));
+  };
+  auto load_i4 = [&](llvm::Value *v, uint32_t r) {
+    return builder.CreateLoad(types._int4, builder.CreateGEP(verts_arr_i4_ty, verts_i4, {v, builder.getInt32(r)}));
+  };
+
+  llvm::Value *p[3] = {nullptr, nullptr, nullptr};
+  if (pos_reg != ~0u) {
+    for (unsigned k = 0; k < 3; k++)
+      p[k] = load_f4(vidx[k], pos_reg);
+  }
+  auto *vp_info = builder.CreateLoad(types._float4, function->getArg(vp_buf_idx));
+  auto *half_pixel = builder.CreateShuffleVector(vp_info, llvm::ArrayRef<int>{0, 1});
+  auto fn_dilate = module.getOrInsertFunction(
+      "dxmt.conservative_dilate",
+      llvm::FunctionType::get(types._float4, {types._float4, types._float4, types._float4, types._float2, types._int}, false)
+  );
+
+  for (unsigned k = 0; k < 3; k++) {
+    llvm::Value *vk = builder.getInt32(k);
+    if (pos_reg != ~0u) {
+      auto *dilated_pos = builder.CreateCall(fn_dilate, {p[0], p[1], p[2], half_pixel, vk});
+      air.CreateSetMeshPosition(vk, dilated_pos);
+    }
+    for (const auto &a : attrs) {
+      llvm::Type *dst_ty = air::get_llvm_type(a.type, context);
+      llvm::Value *raw_i4 = load_i4(vidx[k], a.reg);
+      llvm::Value *val = raw_i4;
+      if (dst_ty == types._float4) {
+        val = builder.CreateBitCast(raw_i4, types._float4);
+      } else if (dst_ty == types._half4) {
+        val = builder.CreateFPTrunc(builder.CreateBitCast(raw_i4, types._float4), types._half4);
+      } else if (dst_ty != types._int4) {
+        val = builder.CreateBitCast(raw_i4, dst_ty);
+      }
+      air.CreateSetMeshVertexData(vk, a.data_idx, val);
+    }
+    for (auto x : llvm::enumerate(pVertexStage->clip_distance_scalars)) {
+      if (x.value().reg >= max_reg)
+        continue;
+      auto *f4 = load_f4(vidx[k], x.value().reg);
+      auto *c = builder.CreateExtractElement(f4, x.value().component);
+      air.CreateSetMeshClipDistance(vk, builder.getInt32(x.index()), c);
+    }
+  }
+  if (rt_array_reg != ~0u) {
+    auto *v = builder.CreateExtractElement(load_i4(vidx[0], rt_array_reg), (uint64_t)0);
+    air.CreateSetMeshRenderTargetArrayIndex(builder.getInt32(0), v);
+  }
+  if (vp_array_reg != ~0u) {
+    auto *v = builder.CreateExtractElement(load_i4(vidx[0], vp_array_reg), (uint64_t)0);
+    air.CreateSetMeshViewportArrayIndex(builder.getInt32(0), v);
+  }
+
+  air.CreateSetMeshIndex(builder.getInt32(0), builder.getInt32(0));
+  air.CreateSetMeshIndex(builder.getInt32(1), builder.getInt32(1));
+  air.CreateSetMeshIndex(builder.getInt32(2), builder.getInt32(2));
+  air.CreateSetMeshPrimitiveCount(builder.getInt32(1));
+
+  builder.CreateRetVoid();
+  module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
+  return llvm::Error::success();
+}
 
 } // namespace dxmt::dxbc

@@ -338,8 +338,73 @@ public:
   }
 };
 
+class ComputePipelineState;
+class FunctionHandle;
+
+class AccelerationStructure : public Resource {
+public:
+  uint64_t
+  gpuResourceID() const {
+    return MTLAccelerationStructure_gpuResourceID(handle);
+  }
+
+  uint64_t
+  size() const {
+    return MTLAccelerationStructure_size(handle);
+  }
+};
+
+class FunctionHandle : public Object {
+public:
+};
+
+class VisibleFunctionTable : public Resource {
+public:
+  void
+  setFunction(FunctionHandle fn_handle, uint64_t index) {
+    MTLVisibleFunctionTable_setFunction(handle, fn_handle.handle, index);
+  }
+
+  uint64_t
+  gpuResourceID() const {
+    return MTLVisibleFunctionTable_gpuResourceID(handle);
+  }
+};
+
+class IntersectionFunctionTable : public Resource {
+public:
+  void
+  setFunction(FunctionHandle fn_handle, uint64_t index) {
+    MTLIntersectionFunctionTable_setFunction(handle, fn_handle.handle, index);
+  }
+
+  uint64_t
+  gpuResourceID() const {
+    return MTLIntersectionFunctionTable_gpuResourceID(handle);
+  }
+};
+
 class ComputePipelineState : public Object {
 public:
+  uint64_t
+  maxTotalThreadsPerThreadgroup() const {
+    return MTLComputePipelineState_maxTotalThreadsPerThreadgroup(handle);
+  }
+
+  Reference<IntersectionFunctionTable>
+  newIntersectionFunctionTable(uint64_t function_count) {
+    return Reference<IntersectionFunctionTable>(MTLComputePipelineState_newIntersectionFunctionTable(handle, function_count));
+  }
+
+  Reference<VisibleFunctionTable>
+  newVisibleFunctionTable(uint64_t function_count) {
+    return Reference<VisibleFunctionTable>(MTLComputePipelineState_newVisibleFunctionTable(handle, function_count));
+  }
+
+  Reference<FunctionHandle>
+  functionHandleWithFunction(const Object &function) {
+    return Reference<FunctionHandle>(MTLComputePipelineState_functionHandleWithFunction(handle, function.handle));
+  }
 };
 
 class RenderPipelineState : public Object {
@@ -556,6 +621,42 @@ public:
     cmd.fence = fence.handle;
     MTLComputeCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
   }
+
+  void
+  setVisibleFunctionTable(VisibleFunctionTable table, uint8_t index) {
+    struct wmtcmd_compute_setvisiblefunctiontable cmd;
+    cmd.type = WMTComputeCommandSetVisibleFunctionTable;
+    cmd.next.set(nullptr);
+    cmd.table = table.handle;
+    cmd.index = index;
+    MTLComputeCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  }
+};
+
+class AccelerationStructureCommandEncoder : public CommandEncoder {
+public:
+  void
+  encodeCommands(const wmtcmd_as_nop *cmd_head) {
+    MTLAccelerationStructureCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)cmd_head);
+  }
+
+  void
+  waitForFence(Fence fence) {
+    struct wmtcmd_as_fence_op cmd;
+    cmd.type = WMTASCommandWaitForFence;
+    cmd.next.set(nullptr);
+    cmd.fence = fence.handle;
+    MTLAccelerationStructureCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  }
+
+  void
+  updateFence(Fence fence) {
+    struct wmtcmd_as_fence_op cmd;
+    cmd.type = WMTASCommandUpdateFence;
+    cmd.next.set(nullptr);
+    cmd.fence = fence.handle;
+    MTLAccelerationStructureCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  }
 };
 
 class MetalDrawable : public Object {
@@ -680,8 +781,27 @@ public:
   }
 
   RenderCommandEncoder
+  renderCommandEncoder(WMTRenderPassInfo &info, const WMTSamplePosition *positions, uint32_t count) {
+    if (!count)
+      return renderCommandEncoder(info);
+    return RenderCommandEncoder{
+        MTLCommandBuffer_renderCommandEncoderWithSamplePositions(handle, &info, positions, count)
+    };
+  }
+
+  RenderCommandEncoder
   renderCommandEncoder(WMTRenderPassInfo &info) {
     return RenderCommandEncoder{MTLCommandBuffer_renderCommandEncoder(handle, &info)};
+  }
+
+  RenderCommandEncoder
+  renderCommandEncoderWithSampleBuffers(
+      WMTRenderPassInfo &info, const WMTSamplePosition *positions, uint32_t count,
+      const WMTSampleBufferAttachmentInfo *attachments, uint64_t num_attachments
+  ) {
+    return RenderCommandEncoder{MTLCommandBuffer_renderCommandEncoderWithSampleBuffers(
+        handle, &info, positions, count, attachments, num_attachments
+    )};
   }
 
   BlitCommandEncoder
@@ -699,6 +819,20 @@ public:
     return ComputeCommandEncoder{MTLCommandBuffer_computeCommandEncoder(handle, concurrent)};
   }
 
+  ComputeCommandEncoder
+  computeCommandEncoderWithSampleBuffers(
+      WMTSampleBufferAttachmentInfo *attachments, uint64_t num_attachments, bool concurrent
+  ) {
+    return ComputeCommandEncoder{
+        MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(handle, attachments, num_attachments, concurrent)
+    };
+  }
+
+  AccelerationStructureCommandEncoder
+  accelerationStructureCommandEncoder() {
+    return AccelerationStructureCommandEncoder{MTLCommandBuffer_accelerationStructureCommandEncoder(handle)};
+  }
+
   void
   presentDrawable(MetalDrawable drawable) {
     MTLCommandBuffer_presentDrawable(handle, drawable);
@@ -712,6 +846,16 @@ public:
   void
   encodeSpatialScale(FXSpatialScaler scaler, Texture color, Texture output, Fence fence) {
     MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence);
+  }
+
+  void
+  encodeFrameInterpolation(Object interpolator, const WMTFXFrameInterpolatorProps &props) {
+    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator.handle, &props);
+  }
+
+  void
+  encodeTemporalDenoisedScale(Object scaler, const WMTFXTemporalDenoisedScalerProps &props) {
+    MTLCommandBuffer_encodeTemporalDenoisedScale(handle, scaler.handle, &props);
   }
 
   void
@@ -733,6 +877,52 @@ public:
   void
   addResidencySet(ResidencySet residency_set) {
     MTLCommandQueue_addResidencySet(handle, residency_set.handle);
+  }
+};
+
+class MTL4CommandQueue : public Object {
+public:
+  void
+  addResidencySet(ResidencySet residency_set) {
+    MTL4CommandQueue_addResidencySet(handle, residency_set.handle);
+  }
+
+  void
+  waitForEvent(Event event, uint64_t value) {
+    MTL4CommandQueue_waitForEvent(handle, event.handle, value);
+  }
+
+  void
+  signalEvent(Event event, uint64_t value) {
+    MTL4CommandQueue_signalEvent(handle, event.handle, value);
+  }
+
+  void
+  updateTextureMappings(
+      Texture texture, Heap heap, const WMTUpdateSparseTextureMappingOp *ops, uint32_t count
+  ) {
+    MTL4CommandQueue_updateTextureMappings(handle, texture.handle, heap.handle, ops, count);
+  }
+
+  void
+  copyTextureMappings(
+      Texture src_texture, Texture dst_texture, const WMTCopySparseTextureMappingOp *ops, uint32_t count
+  ) {
+    MTL4CommandQueue_copyTextureMappings(handle, src_texture.handle, dst_texture.handle, ops, count);
+  }
+
+  void
+  updateBufferMappings(
+      Buffer buffer, Heap heap, const WMTUpdateSparseBufferMappingOp *ops, uint32_t count
+  ) {
+    MTL4CommandQueue_updateBufferMappings(handle, buffer.handle, heap.handle, ops, count);
+  }
+
+  void
+  copyBufferMappings(
+      Buffer src_buffer, Buffer dst_buffer, const WMTCopySparseBufferMappingOp *ops, uint32_t count
+  ) {
+    MTL4CommandQueue_copyBufferMappings(handle, src_buffer.handle, dst_buffer.handle, ops, count);
   }
 };
 
@@ -974,6 +1164,26 @@ public:
   }
 
   bool
+  supportsFXFrameInterpolator() {
+    return MTLDevice_supportsFXFrameInterpolator(handle);
+  }
+
+  Reference<Object>
+  newFrameInterpolator(const WMTFXFrameInterpolatorInfo &info) {
+    return Reference<Object>(MTLDevice_newFrameInterpolator(handle, &info));
+  }
+
+  bool
+  supportsFXTemporalDenoisedScaler() {
+    return MTLDevice_supportsFXTemporalDenoisedScaler(handle);
+  }
+
+  Reference<Object>
+  newTemporalDenoisedScaler(const WMTFXTemporalDenoisedScalerInfo &info) {
+    return Reference<Object>(MTLDevice_newTemporalDenoisedScaler(handle, &info));
+  }
+
+  bool
   supportsFXTemporalScaler() {
     return MTLDevice_supportsFXTemporalScaler(handle);
   }
@@ -988,6 +1198,11 @@ public:
     return Reference<Texture>(MTLDevice_newSharedTexture(handle, &info));
   }
 
+  void
+  sampleTimestamps(uint64_t *cpu_timestamp, uint64_t *gpu_timestamp) {
+    MTLDevice_sampleTimestamps(handle, cpu_timestamp, gpu_timestamp);
+  }
+
   Reference<CounterSampleBuffer>
   newCounterSampleBuffer(uint32_t sample_count, bool shared = true) {
     return Reference<CounterSampleBuffer>(MTLCounterSampleBuffer_newTimestampBuffer(handle, sample_count, shared));
@@ -996,6 +1211,61 @@ public:
   Reference<IndirectCommandBuffer>
   newIndirectCommandBuffer(WMTIndirectCommandBufferInfo &info, uint64_t max_count, WMTResourceOptions options) {
     return Reference<IndirectCommandBuffer>(MTLDevice_newIndirectCommandBuffer(handle, &info, max_count, options));
+  }
+
+  bool
+  supportsPlacementSparse() {
+    return MTLDevice_supportsPlacementSparse(handle);
+  }
+
+  WMTSize
+  sparseTileSize(
+      WMTTextureType texture_type, WMTPixelFormat pixel_format, uint32_t sample_count, WMTSparsePageSize page_size
+  ) {
+    return MTLDevice_sparseTileSize(handle, texture_type, pixel_format, sample_count, page_size);
+  }
+
+  Reference<Texture>
+  newPlacementSparseTexture(
+      WMTTextureInfo &info, WMTSparsePageSize page_size, uint32_t &first_mip_in_tail, uint64_t &tail_size_in_bytes
+  ) {
+    return Reference<Texture>(
+        MTLDevice_newPlacementSparseTexture(handle, &info, page_size, &first_mip_in_tail, &tail_size_in_bytes)
+    );
+  }
+
+  Reference<Buffer>
+  newPlacementSparseBuffer(WMTBufferInfo &info, WMTSparsePageSize page_size) {
+    return Reference<Buffer>(MTLDevice_newPlacementSparseBuffer(handle, &info, page_size));
+  }
+
+  Reference<MTL4CommandQueue>
+  newMTL4CommandQueue() {
+    return Reference<MTL4CommandQueue>(MTLDevice_newMTL4CommandQueue(handle));
+  }
+
+  bool
+  supportsRaytracing() {
+    return MTLDevice_supportsRaytracing(handle);
+  }
+
+  WMTAccelerationStructureSizes
+  accelerationStructureSizes(const WMTASBuildDesc &desc) {
+    WMTAccelerationStructureSizes sizes{};
+    MTLDevice_accelerationStructureSizes(handle, &desc, &sizes);
+    return sizes;
+  }
+
+  Reference<AccelerationStructure>
+  newAccelerationStructure(uint64_t size) {
+    return Reference<AccelerationStructure>(MTLDevice_newAccelerationStructure(handle, size));
+  }
+
+  Reference<ComputePipelineState>
+  newComputePipelineStateWithLinkedFunctions(const WMTLinkedComputePipelineInfo &info, Error &error) {
+    return Reference<ComputePipelineState>(
+        MTLDevice_newComputePipelineStateWithLinkedFunctions(handle, &info, &error.handle)
+    );
   }
 };
 

@@ -33,6 +33,9 @@ DxgiOptions::DxgiOptions(const Config &config) {
   this->customDeviceDesc =
       config.getOption<std::string>("dxgi.customDeviceDesc", "");
   this->forceSDR = config.getOption<bool>("dxgi.forceSDR", false);
+  this->maxDeviceMemory = uint64_t(config.getOption<int32_t>("dxgi.maxDeviceMemory", 0)) << 20;
+  this->maxSharedMemory = uint64_t(config.getOption<int32_t>("dxgi.maxSharedMemory", 0)) << 20;
+  this->maxVideoMemoryBudget = uint64_t(config.getOption<int32_t>("dxgi.maxVideoMemoryBudget", 0)) << 20;
 }
 
 } // namespace dxmt

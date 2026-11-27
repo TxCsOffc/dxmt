@@ -1,3 +1,4 @@
+#include <cmath>
 /*
  * Copyright 2026 Feifan He for CodeWeavers
  *
@@ -131,6 +132,8 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   Com<IDXGIOutput1> target_;
   wsi::DXMTWindowState window_state_;
   ULONG presentation_count_ = 0;
+  MTLD3D12CommandQueue::PresentStatistics present_stats_;
+  int64_t stats_start_qpc_ = 0;
   DXGI_SWAP_CHAIN_DESC1 desc_;
   D3D12_RESOURCE_DESC backbuffer_desc_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
@@ -145,6 +148,14 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   HUDState hud;
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
+  bool allow_tearing_opt_ = false;
+  UINT last_logged_sync_ = UINT_MAX;
+  UINT last_logged_flags_ = UINT_MAX;
+  bool last_logged_sync_enabled_ = true;
+  DXGI_RGBA background_color_ = {0.f, 0.f, 0.f, 1.f};
+  DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+  UINT source_width_ = 0;
+  UINT source_height_ = 0;
   ModeSetGuard modeset_guard_;
   dxmt::mutex mutex_;
 
@@ -200,6 +211,7 @@ public:
     }
 
     preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
+    allow_tearing_opt_ = Config::getInstance().getOption<bool>("d3d12.allowTearing", false);
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) && current_mode.refreshRate.denominator != 0 &&
         current_mode.refreshRate.numerator != 0) {
@@ -281,6 +293,7 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
+    WARN("D3D12SwapChain::SetFullscreenState(", Fullscreen, ") windowed=", fullscreen_desc_.Windowed);
     Com<IDXGIOutput1> target;
 
     if (pTarget) {
@@ -493,6 +506,7 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) final {
+    WARN("D3D12SwapChain::ResizeBuffers(", BufferCount, ", ", Width, "x", Height, ", fmt ", Format, ", flags ", flags, ")");
     if (Width == 0 || Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
     } else {
@@ -516,6 +530,7 @@ public:
 
     backbuffer_desc_.Format = desc_.Format;
 
+    queue_->WaitUntilGPUIdle();
     backbuffers_.clear();
     if (BufferCount == 0) {
       BufferCount = desc_.BufferCount;
@@ -543,6 +558,7 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   ResizeTarget(const DXGI_MODE_DESC *pDesc) final {
+    WARN("D3D12SwapChain::ResizeTarget(", pDesc ? pDesc->Width : 0, "x", pDesc ? pDesc->Height : 0, ")");
     if (!pDesc)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -588,7 +604,7 @@ public:
             ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
             desc_.Height * scale_factor, desc_.SampleDesc.Count
         )) {
-      // TODO(d3d12): flush command queue
+      queue_->WaitUntilGPUIdle();
     }
   };
 
@@ -643,12 +659,25 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) final {
-    DEBUG("DXGISwapChain::GetFrameStatistics: stub");
-    stats->PresentCount = presentation_count_;
-    stats->SyncRefreshCount = presentation_count_;
-    stats->PresentRefreshCount = presentation_count_;
-    stats->SyncGPUTime = {};
-    stats->SyncQPCTime = {};
+    if (!stats)
+      return E_INVALIDARG;
+    /* presents whose command buffers have completed, and the refresh count derived from the display's refresh
+       rate at the time the latest of them completed */
+    uint32_t completed = present_stats_.completed.load(std::memory_order_acquire);
+    if (!completed)
+      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    int64_t last = present_stats_.last_qpc.load(std::memory_order_relaxed);
+    if (!stats_start_qpc_)
+      stats_start_qpc_ = last;
+    double hz = init_refresh_rate_ != DBL_MAX ? init_refresh_rate_ : 60.0;
+    UINT refresh = UINT(double(last - stats_start_qpc_) * hz / double(freq.QuadPart));
+    stats->PresentCount = completed;
+    stats->PresentRefreshCount = refresh;
+    stats->SyncRefreshCount = refresh;
+    stats->SyncQPCTime.QuadPart = last;
+    stats->SyncGPUTime.QuadPart = last;
     return S_OK;
   };
 
@@ -695,8 +724,10 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetCoreWindow(REFIID refiid, void **ppUnk) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    /* an HWND swap chain has no CoreWindow; DXGI answers DXGI_ERROR_INVALID_CALL */
+    if (ppUnk)
+      *ppUnk = nullptr;
+    return DXGI_ERROR_INVALID_CALL;
   };
 
   DXMT_HOTPATCHABLE
@@ -706,16 +737,51 @@ public:
     HRESULT hr = S_OK;
     if (desc_.Width == 0 || desc_.Height == 0)
       hr = DXGI_STATUS_OCCLUDED;
+    if (device_->DeviceRemovedReason() != S_OK)
+      return DXGI_ERROR_DEVICE_REMOVED;
     if (PresentFlags & DXGI_PRESENT_TEST)
       return hr;
+
+    int64_t fg_last = device_->fg_last_qpc.load(std::memory_order_relaxed);
+    double fg_interval = device_->fg_frame_interval.load(std::memory_order_relaxed);
+    bool fg_active = false;
+    if (fg_last && fg_interval > 0.0) {
+      LARGE_INTEGER now, freq;
+      QueryPerformanceCounter(&now);
+      QueryPerformanceFrequency(&freq);
+      fg_active = double(now.QuadPart - fg_last) / double(freq.QuadPart) < 0.25;
+    }
+
+    /* Frame generation presents an interpolated and a rendered frame back to back; keep displaySync enabled
+     * and pace them over the rendered frame interval even when the app requests SyncInterval=0 / ALLOW_TEARING
+     * (Metal has no tearing; unpaced back-to-back presents cause 1:3 cadence / double images). */
+    bool tearing = allow_tearing_opt_ && (SyncInterval == 0) && !fg_active;
+    bool display_sync = !tearing;
+    presenter->changeDisplaySync(display_sync);
+    if (SyncInterval != last_logged_sync_ || PresentFlags != last_logged_flags_ ||
+        display_sync != last_logged_sync_enabled_) {
+      last_logged_sync_ = SyncInterval;
+      last_logged_flags_ = PresentFlags;
+      last_logged_sync_enabled_ = display_sync;
+      WARN("D3D12SwapChain::Present1: sync=", SyncInterval, " flags=0x", std::hex, PresentFlags, std::dec,
+           " displaySync=", display_sync, " fg=", fg_active);
+    }
 
     double vsync_duration = std::max(
         SyncInterval * 1.0 / (preferred_max_frame_rate ? preferred_max_frame_rate : init_refresh_rate_),
         preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0
     );
 
+    if (display_sync && fg_active) {
+      double refresh = 1.0 / (init_refresh_rate_ != DBL_MAX ? init_refresh_rate_ : 60.0);
+      double refreshes = std::max(1.0, std::floor(fg_interval * 0.5 / refresh + 0.1));
+      vsync_duration = std::max(vsync_duration, std::min((refreshes - 0.5) * refresh, 0.05));
+    }
+
     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
+    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration, &present_stats_);
+    if (FAILED(hr) || hr != S_OK)
+      WARN_ONCE("D3D12SwapChain::Present: hr=", str::format(std::hex, hr));
 
     presentation_count_ += 1;
 
@@ -730,42 +796,63 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
-    IMPLEMENT_ME;
+    if (!ppRestrictToOutput)
+      return E_INVALIDARG;
+    *ppRestrictToOutput = nullptr;
+    return DXGI_ERROR_NOT_FOUND;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   SetBackgroundColor(const DXGI_RGBA *pColor) final {
-    IMPLEMENT_ME;
+    if (!pColor)
+      return E_INVALIDARG;
+    background_color_ = *pColor;
+    return S_OK;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   GetBackgroundColor(DXGI_RGBA *pColor) final {
-    IMPLEMENT_ME;
+    if (!pColor)
+      return E_INVALIDARG;
+    *pColor = background_color_;
+    return S_OK;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   SetRotation(DXGI_MODE_ROTATION Rotation) final {
-    IMPLEMENT_ME;
+    if (Rotation < DXGI_MODE_ROTATION_IDENTITY || Rotation > DXGI_MODE_ROTATION_ROTATE270)
+      return E_INVALIDARG;
+    rotation_ = Rotation;
+    return S_OK;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   GetRotation(DXGI_MODE_ROTATION *pRotation) final {
-    IMPLEMENT_ME;
+    if (!pRotation)
+      return E_INVALIDARG;
+    *pRotation = rotation_;
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   SetSourceSize(UINT width, UINT height) override {
-    IMPLEMENT_ME
+    if (width == 0 || height == 0 || width > desc_.Width || height > desc_.Height)
+      return E_INVALIDARG;
+    source_width_ = width;
+    source_height_ = height;
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   GetSourceSize(UINT *width, UINT *height) override {
-    IMPLEMENT_ME
+    if (!width || !height)
+      return E_INVALIDARG;
+    *width = source_width_ ? source_width_ : desc_.Width;
+    *height = source_height_ ? source_height_ : desc_.Height;
     return S_OK;
   };
 
@@ -845,7 +932,7 @@ public:
   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
     if (presenter->changeLayerColorSpace(target_color_space)) {
-      // TODO(d3d12): flush command queue
+      queue_->WaitUntilGPUIdle();
     }
     colorspace_ = ColorSpace;
     return S_OK;
@@ -853,13 +940,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) override {
-    return S_OK;
     if (Type == DXGI_HDR_METADATA_TYPE_NONE) {
       presenter->changeHDRMetadata(nullptr);
       return S_OK;
     }
     if (Type == DXGI_HDR_METADATA_TYPE_HDR10) {
-      if (Size != sizeof(WMTHDRMetadata))
+      if (!pMetaData || Size != sizeof(WMTHDRMetadata))
         return E_INVALIDARG;
       presenter->changeHDRMetadata(reinterpret_cast<const WMTHDRMetadata *>(pMetaData));
       return S_OK;

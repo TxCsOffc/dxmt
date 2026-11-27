@@ -18,6 +18,35 @@ enum airconv_unixcalls {
   unix_sm50_compile_tessellation_hull,
   unix_sm50_compile_tessellation_domain,
   unix_sm50_get_arguments_info = 88,
+  unix_sm50_inspect_raytracing_library = 174,
+  unix_sm50_compile_raytracing_export = 175,
+  unix_sm50_get_varying_link = 186,
+};
+
+struct sm50_get_varying_link_params {
+  sm50_shader_t vertex_shader;
+  sm50_shader_t pixel_shader;
+  struct SM50_SHADER_VARYING_LINK_DATA *link;
+  int ret;
+};
+
+struct sm50_inspect_raytracing_library_params {
+  const void *bytecode;
+  size_t bytecode_size;
+  struct SM50_RT_EXPORT_INFO *exports;
+  uint32_t *export_count;
+  sm50_error_t *error;
+  int ret;
+};
+
+struct sm50_compile_raytracing_export_params {
+  const void *bytecode;
+  size_t bytecode_size;
+  const struct SM50_SHADER_RT_EXPORT_DATA *args;
+  const char *func_name;
+  sm50_bitcode_t *bitcode;
+  sm50_error_t *error;
+  int ret;
 };
 
 struct sm50_initialize_params {

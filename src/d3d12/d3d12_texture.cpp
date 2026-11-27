@@ -1,3 +1,4 @@
+#include <set>
 /*
  * Copyright 2026 Feifan He for CodeWeavers
  *
@@ -20,8 +21,27 @@
 #include "d3d12_pageable.hpp"
 #include "dxmt_format.hpp"
 #include "com/com_pointer.hpp"
+#include "util_env.hpp"
 
 namespace dxmt {
+
+namespace {
+bool
+IsTypelessDXGIFormat(DXGI_FORMAT f) {
+  switch (f) {
+  case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+  case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+  case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R32_TYPELESS:
+  case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16_TYPELESS:
+  case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC3_TYPELESS:
+  case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+  case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC7_TYPELESS:
+    return true;
+  default:
+    return false;
+  }
+}
+} // namespace
 
 HRESULT
 PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc) {
@@ -109,7 +129,7 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
     Usage |= WMTTextureUsageRenderTarget;
   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    Usage |= WMTTextureUsageRenderTarget;
+    Usage |= WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead; /* read by the depth bounds emulation */
   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
     Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
     if (Format.PixelFormat == WMTPixelFormatR32Uint || Format.PixelFormat == WMTPixelFormatR32Sint ||
@@ -118,6 +138,18 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   }
   if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
     Usage |= WMTTextureUsageShaderRead;
+  /* PixelFormatView turns off lossless compression (dxmtbench: gbuffer 0.51 -> 0.48 ms, PCF light 0.20 -> 0.18 ms),
+     so only textures that can get a view of another format keep it: typeless ones, UAVs (uint views for clears) and
+     depth-stencil ones (stencil views). Swizzled and sRGB views need no PixelFormatView (checked under the Metal
+     validation layer, same results on a compressed texture), and a depth-only texture is always viewed in its own
+     format (Texture::createView). DXMT_TEX_COMPRESS=0 keeps PixelFormatView everywhere. */
+  static bool compress_env = env::getEnvVar("DXMT_TEX_COMPRESS") != "0";
+  bool depth_only = InfoOut.pixel_format == WMTPixelFormatDepth32Float || InfoOut.pixel_format == WMTPixelFormatDepth16Unorm;
+  bool needs_pfv = depth_only ? false
+                              : (IsTypelessDXGIFormat(Desc.Format) || (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+                                 (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+  if (compress_env && !needs_pfv)
+    Usage = WMTTextureUsage(Usage & ~WMTTextureUsagePixelFormatView);
   InfoOut.usage = Usage;
 
   // TODO: decide storage mode
@@ -170,6 +202,83 @@ EncodeComponentMapping(UINT Shader4ComponentMapping, WMTPixelFormat Format) {
   return WMTPixelFormat(ENCODE_FORMAT_SWIZZLE(Format, Map[MappingR], Map[MappingG], Map[MappingB], Map[MappingA]));
 }
 
+static D3D12_TILE_SHAPE
+SynthesizeStandardTileShape(const D3D12_RESOURCE_DESC &desc, const MTL_DXGI_FORMAT_DESC &fmt) {
+  UINT block_w = (fmt.Flag & MTL_DXGI_FORMAT_BC) ? 4u : 1u;
+  UINT block_h = block_w;
+  UINT block_bytes = fmt.BytesPerTexel ? fmt.BytesPerTexel : 4u;
+  UINT samples = std::max<UINT>(1u, desc.SampleDesc.Count);
+
+  if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+    UINT w = std::max<UINT>(1u, static_cast<UINT>(kD3D12TileSize) / block_bytes);
+    return {w * block_w, 1, 1};
+  }
+
+  if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+    UINT w = 32, h = 32, d = 16;
+    switch (block_bytes) {
+    case 1:  w = 64; h = 32; d = 32; break;
+    case 2:  w = 32; h = 32; d = 32; break;
+    case 4:  w = 32; h = 32; d = 16; break;
+    case 8:  w = 32; h = 16; d = 16; break;
+    case 16: w = 16; h = 16; d = 16; break;
+    default: break;
+    }
+    return {w * block_w, h * block_h, d};
+  }
+
+  UINT w = 128, h = 128;
+  switch (block_bytes) {
+  case 1:
+    switch (samples) {
+    case 1: w = 256; h = 256; break;
+    case 2: w = 128; h = 128; break;
+    case 4: w = 128; h = 256; break;
+    case 8: w = 64;  h = 128; break;
+    default: w = 64; h = 64;  break;
+    }
+    break;
+  case 2:
+    switch (samples) {
+    case 1: w = 256; h = 128; break;
+    case 2: w = 128; h = 128; break;
+    case 4: w = 128; h = 64;  break;
+    case 8: w = 64;  h = 64;  break;
+    default: w = 64; h = 32;  break;
+    }
+    break;
+  case 4:
+    switch (samples) {
+    case 1: w = 128; h = 128; break;
+    case 2: w = 64;  h = 128; break;
+    case 4: w = 64;  h = 64;  break;
+    case 8: w = 32;  h = 64;  break;
+    default: w = 32; h = 32;  break;
+    }
+    break;
+  case 8:
+    switch (samples) {
+    case 1: w = 128; h = 64; break;
+    case 2: w = 64;  h = 64; break;
+    case 4: w = 64;  h = 32; break;
+    case 8: w = 32;  h = 32; break;
+    default: w = 32; h = 16; break;
+    }
+    break;
+  case 16:
+  default:
+    switch (samples) {
+    case 1: w = 64; h = 64; break;
+    case 2: w = 32; h = 64; break;
+    case 4: w = 32; h = 32; break;
+    case 8: w = 16; h = 32; break;
+    default: w = 16; h = 16; break;
+    }
+    break;
+  }
+  return {w * block_w, h * block_h, 1};
+}
+
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   D3D12_HEAP_PROPERTIES heap_props_;
@@ -181,12 +290,16 @@ public:
   HRESULT
   Initialize(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
-      D3D12_RESOURCE_STATES InitialState, MTLD3D12Heap *pHeap, UINT64 HeapOffset
+      D3D12_RESOURCE_STATES InitialState, MTLD3D12Heap *pHeap, UINT64 HeapOffset, bool reserved = false
   ) {
     // TODO: validate and normalize
     desc_ = *pDesc;
-    heap_props_ = *pHeapProps;
+    if (pHeapProps)
+      heap_props_ = *pHeapProps;
+    else
+      heap_props_ = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     heap_flags_ = HeapFlags;
+    is_reserved = reserved;
 
     switch (InitialState) {
     case D3D12_RESOURCE_STATE_RENDER_TARGET: {
@@ -219,7 +332,192 @@ public:
 
     texture = new Texture(texture_info, device_->GetMTLDevice());
     Flags<TextureAllocationFlag> flags = {};
-    if (pHeap) {
+    if (reserved) {
+      MTL_DXGI_FORMAT_DESC fmt_desc{};
+      if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, fmt_desc)))
+        return E_INVALIDARG;
+
+      uint32_t depth_0 = (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? desc_.DepthOrArraySize : 1u;
+      bool quirk_exclude =
+          (desc_.SampleDesc.Count > 1) || (fmt_desc.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER) ||
+          (fmt_desc.PlanarCount > 1) || (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
+          ((fmt_desc.Flag & MTL_DXGI_FORMAT_BC) && desc_.Width <= 4 && depth_0 == 1);
+
+      uint32_t mtl_first_mip_in_tail = desc_.MipLevels;
+      uint64_t mtl_tail_size_bytes = 0;
+      Rc<TextureAllocation> sparse_alloc;
+      if (!quirk_exclude && device_->GetMTLDevice().supportsPlacementSparse()) {
+        sparse_alloc = texture->allocateSparse(
+            flags, WMTSparsePageSize64, mtl_first_mip_in_tail, mtl_tail_size_bytes
+        );
+      }
+      if (!sparse_alloc) {
+        WARN("CreateReservedTexture: using fallback private texture for format=", desc_.Format,
+             " dim=", desc_.Dimension, " ", desc_.Width, "x", desc_.Height, "x", desc_.DepthOrArraySize);
+        is_sparse_fallback = true;
+        flags.set(TextureAllocationFlag::GpuPrivate);
+        sparse_alloc = texture->allocate(flags);
+        mtl_first_mip_in_tail = desc_.MipLevels;
+        mtl_tail_size_bytes = 0;
+      }
+      texture->rename(std::move(sparse_alloc));
+      device_->RegisterResidency(texture->current()->texture());
+
+      auto mtl_dev = device_->GetMTLDevice();
+      D3D12_TILE_SHAPE shape{};
+      if (!is_sparse_fallback) {
+        WMTSize ts = mtl_dev.sparseTileSize(
+            texture_info.type, texture_info.pixel_format, texture_info.sample_count, WMTSparsePageSize64
+        );
+        shape = {static_cast<UINT>(ts.width), static_cast<UINT>(ts.height), static_cast<UINT>(ts.depth)};
+      }
+      if (shape.WidthInTexels == 0 || shape.HeightInTexels == 0 || shape.DepthInTexels == 0) {
+        shape = SynthesizeStandardTileShape(desc_, fmt_desc);
+      }
+
+      UINT mips = desc_.MipLevels;
+      UINT array_len = (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : desc_.DepthOrArraySize;
+      UINT mtl_tail = std::min<UINT>(mtl_first_mip_in_tail, mips);
+
+      UINT d3d_standard_mips = 0;
+      if (!is_sparse_fallback) {
+        for (UINT m = 0; m < mtl_tail; m++) {
+          UINT mw = std::max<UINT>(1u, static_cast<UINT>(desc_.Width >> m));
+          UINT mh = std::max<UINT>(1u, desc_.Height >> m);
+          UINT md = std::max<UINT>(1u, depth_0 >> m);
+          if (mw < shape.WidthInTexels || mh < shape.HeightInTexels || md < shape.DepthInTexels)
+            break;
+          d3d_standard_mips++;
+        }
+      } else {
+        d3d_standard_mips = mips;
+      }
+
+      auto info = std::make_unique<SparseTilingInfo>();
+      info->is_buffer = false;
+      info->mip_levels = mips;
+      info->array_length = array_len;
+      info->tile_shape = shape;
+      info->tilings.resize(mips * array_len);
+
+      UINT running_tiles = 0;
+      for (UINT s = 0; s < array_len; s++) {
+        for (UINT m = 0; m < mips; m++) {
+          UINT sub = s * mips + m;
+          if (m < d3d_standard_mips) {
+            UINT mw = std::max<UINT>(1u, static_cast<UINT>(desc_.Width >> m));
+            UINT mh = std::max<UINT>(1u, desc_.Height >> m);
+            UINT md = std::max<UINT>(1u, depth_0 >> m);
+            UINT tw = align(mw, shape.WidthInTexels) / shape.WidthInTexels;
+            UINT th = align(mh, shape.HeightInTexels) / shape.HeightInTexels;
+            UINT td = align(md, shape.DepthInTexels) / shape.DepthInTexels;
+
+            info->tilings[sub].WidthInTiles = tw;
+            info->tilings[sub].HeightInTiles = static_cast<UINT16>(th);
+            info->tilings[sub].DepthInTiles = static_cast<UINT16>(td);
+            info->tilings[sub].StartTileIndexInOverallResource = running_tiles;
+
+            for (UINT tz = 0; tz < td; tz++) {
+              for (UINT ty = 0; ty < th; ty++) {
+                for (UINT tx = 0; tx < tw; tx++) {
+                  SparseTileDesc td_desc;
+                  td_desc.mtl_level = m;
+                  td_desc.d3d_mip = m;
+                  td_desc.array_slice = s;
+                  td_desc.tile_x = tx;
+                  td_desc.tile_y = ty;
+                  td_desc.tile_z = tz;
+                  td_desc.pixel_x = tx * shape.WidthInTexels;
+                  td_desc.pixel_y = ty * shape.HeightInTexels;
+                  td_desc.pixel_z = tz * shape.DepthInTexels;
+                  td_desc.pixel_w = std::min(shape.WidthInTexels, mw - td_desc.pixel_x);
+                  td_desc.pixel_h = std::min(shape.HeightInTexels, mh - td_desc.pixel_y);
+                  td_desc.pixel_d = std::min(shape.DepthInTexels, md - td_desc.pixel_z);
+                  td_desc.is_mtl_tail = false;
+                  info->tiles.push_back(td_desc);
+                  running_tiles++;
+                }
+              }
+            }
+          } else {
+            info->tilings[sub].WidthInTiles = 0;
+            info->tilings[sub].HeightInTiles = 0;
+            info->tilings[sub].DepthInTiles = 0;
+            info->tilings[sub].StartTileIndexInOverallResource = D3D12_PACKED_TILE;
+          }
+        }
+      }
+
+      if (d3d_standard_mips < mips) {
+        info->packed_mips.NumStandardMips = static_cast<UINT8>(d3d_standard_mips);
+        info->packed_mips.NumPackedMips = static_cast<UINT8>(mips - d3d_standard_mips);
+        info->packed_mips.StartTileIndexInOverallResource = running_tiles;
+
+        UINT mtl_tail_pages = 0;
+        if (mtl_tail < mips) {
+          mtl_tail_pages = mtl_tail_size_bytes
+                               ? static_cast<UINT>(align<uint64_t>(mtl_tail_size_bytes, kD3D12TileSize) / kD3D12TileSize)
+                               : 1u;
+        }
+
+        for (UINT s = 0; s < array_len; s++) {
+          UINT slice_start = running_tiles;
+          for (UINT m = d3d_standard_mips; m < mtl_tail; m++) {
+            UINT mw = std::max<UINT>(1u, static_cast<UINT>(desc_.Width >> m));
+            UINT mh = std::max<UINT>(1u, desc_.Height >> m);
+            UINT md = std::max<UINT>(1u, depth_0 >> m);
+            UINT tw = align(mw, shape.WidthInTexels) / shape.WidthInTexels;
+            UINT th = align(mh, shape.HeightInTexels) / shape.HeightInTexels;
+            UINT td = align(md, shape.DepthInTexels) / shape.DepthInTexels;
+            for (UINT tz = 0; tz < td; tz++) {
+              for (UINT ty = 0; ty < th; ty++) {
+                for (UINT tx = 0; tx < tw; tx++) {
+                  SparseTileDesc td_desc;
+                  td_desc.mtl_level = m;
+                  td_desc.d3d_mip = m;
+                  td_desc.array_slice = s;
+                  td_desc.tile_x = tx;
+                  td_desc.tile_y = ty;
+                  td_desc.tile_z = tz;
+                  td_desc.pixel_x = tx * shape.WidthInTexels;
+                  td_desc.pixel_y = ty * shape.HeightInTexels;
+                  td_desc.pixel_z = tz * shape.DepthInTexels;
+                  td_desc.pixel_w = std::min(shape.WidthInTexels, mw - td_desc.pixel_x);
+                  td_desc.pixel_h = std::min(shape.HeightInTexels, mh - td_desc.pixel_y);
+                  td_desc.pixel_d = std::min(shape.DepthInTexels, md - td_desc.pixel_z);
+                  td_desc.is_mtl_tail = false;
+                  info->tiles.push_back(td_desc);
+                  running_tiles++;
+                }
+              }
+            }
+          }
+          for (UINT k = 0; k < mtl_tail_pages; k++) {
+            SparseTileDesc td_desc;
+            td_desc.mtl_level = mtl_tail;
+            td_desc.d3d_mip = mtl_tail;
+            td_desc.array_slice = s;
+            td_desc.tile_x = k;
+            td_desc.tile_y = 0;
+            td_desc.tile_z = 0;
+            td_desc.is_mtl_tail = true;
+            info->tiles.push_back(td_desc);
+            running_tiles++;
+          }
+          if (s == 0)
+            info->packed_tiles_per_slice = running_tiles - slice_start;
+        }
+        info->packed_mips.NumTilesForPackedMips = running_tiles - info->packed_mips.StartTileIndexInOverallResource;
+      } else {
+        info->packed_mips.NumStandardMips = static_cast<UINT8>(mips);
+        info->packed_mips.NumPackedMips = 0;
+        info->packed_mips.NumTilesForPackedMips = 0;
+        info->packed_mips.StartTileIndexInOverallResource = 0;
+      }
+
+      info->total_tile_count = running_tiles;
+      sparse_info = std::move(info);
+    } else if (pHeap) {
       texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
     } else {
       texture->rename(texture->allocate(flags));
@@ -257,6 +555,8 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) {
+    if (is_reserved)
+      return E_INVALIDARG;
     if (!IsCpuVisibleHeap(&heap_props_))
       return E_INVALIDARG;
     UINT subresource_count = desc_.MipLevels;
@@ -358,6 +658,8 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS *pFlags) {
+    if (is_reserved)
+      return E_INVALIDARG;
     if (pHeapProps)
       *pHeapProps = heap_props_;
     if (pFlags)
@@ -389,6 +691,21 @@ public:
       return hr;
 
     view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
+    {
+      /* debugging: report each distinct SRV whose format or component mapping differs from the resource's */
+      static dxmt::mutex seen_mutex;
+      static std::set<uint64_t> seen;
+      UINT mapping = ViewDesc.Shader4ComponentMapping & 0xfff;
+      if (mapping != (D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING & 0xfff) || ViewDesc.Format != desc_.Format) {
+        uint64_t key = (uint64_t(desc_.Format) << 40) | (uint64_t(ViewDesc.Format) << 24) | (uint64_t(mapping) << 8) |
+                       uint64_t(ViewDesc.ViewDimension);
+        std::lock_guard<dxmt::mutex> lock(seen_mutex);
+        if (seen.size() < 256 && seen.insert(key).second)
+          WARN("SRV view: resource format ", desc_.Format, " view format ", ViewDesc.Format, " dimension ",
+               ViewDesc.ViewDimension, " mapping r", mapping & 7, " g", (mapping >> 3) & 7, " b", (mapping >> 6) & 7,
+               " a", (mapping >> 9) & 7, " size ", desc_.Width, "x", desc_.Height, " -> metal ", uint32_t(view_descriptor.format));
+      }
+    }
 
     if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
       view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, texture->pixelFormat());
@@ -475,6 +792,7 @@ public:
         view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.TextureCubeArray.MostDetailedMip;
       else
         view_descriptor.miplevelCount = ViewDesc.TextureCubeArray.MipLevels;
+      view_descriptor.firstArraySlice = ViewDesc.TextureCubeArray.First2DArrayFace;
       if (ViewDesc.TextureCubeArray.NumCubes == ~0u)
         view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.TextureCubeArray.First2DArrayFace;
       else
@@ -521,7 +839,7 @@ public:
       return E_INVALIDARG;
     }
 
-    ResourceMinLODClamp = FLOAT((INT)ResourceMinLODClamp - view_descriptor.firstMiplevel);
+    ResourceMinLODClamp = std::max(0.0f, ResourceMinLODClamp - static_cast<float>(view_descriptor.firstMiplevel));
 
     return Heap->AddShaderResourceView(Index, texture.ptr(), View, ResourceMinLODClamp);
   };
@@ -668,7 +986,7 @@ public:
     }
     case D3D12_RTV_DIMENSION_TEXTURE2D: {
       if (ViewDesc.Texture2D.PlaneSlice)
-        IMPLEMENT_ME
+        return E_INVALIDARG;
       view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
       view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
       view_descriptor.miplevelCount = 1;
@@ -679,7 +997,7 @@ public:
     }
     case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: {
       if (ViewDesc.Texture2DArray.PlaneSlice)
-        IMPLEMENT_ME
+        return E_INVALIDARG;
       view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
@@ -837,10 +1155,24 @@ public:
   };
 
   virtual void STDMETHODCALLTYPE GetResourceTiling(
-      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+      UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) {
-    IMPLEMENT_ME
+    if (sparse_info) {
+      sparse_info->fillGetResourceTiling(
+          TotalTileCount, PackedMipInfo, StandardTileShape, SubresourceTilingCount, FirstSubresourceTiling,
+          SubresourceTilings
+      );
+      return;
+    }
+    if (TotalTileCount)
+      *TotalTileCount = 0;
+    if (PackedMipInfo)
+      *PackedMipInfo = {};
+    if (StandardTileShape)
+      *StandardTileShape = {};
+    if (SubresourceTilingCount)
+      *SubresourceTilingCount = 0;
   };
 };
 
@@ -876,6 +1208,24 @@ CreatePlacedTexture(
   }
 
   HRESULT hr = texture->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, InitialState, pHeap, HeapOffset);
+  if (FAILED(hr))
+    return hr;
+  if (!ppResource)
+    return S_FALSE;
+  return texture->QueryInterface(riid, ppResource);
+}
+
+HRESULT
+CreateReservedTexture(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+) {
+  if (pDesc->Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE &&
+      pDesc->Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
+    return E_INVALIDARG;
+
+  auto texture = Com(new MTLD3D12Texture(pDevice));
+  HRESULT hr = texture->Initialize(nullptr, D3D12_HEAP_FLAG_NONE, pDesc, InitialState, nullptr, 0, true);
   if (FAILED(hr))
     return hr;
   if (!ppResource)

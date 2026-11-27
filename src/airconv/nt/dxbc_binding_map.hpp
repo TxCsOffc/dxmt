@@ -24,7 +24,8 @@ struct TextureDescirptor {
   llvm::air::Texture::ResourceKind ResourceKindLogical;
   llvm::air::Texture::MemoryAccess MemoryAccess;
   llvm::air::Texture::SampleType SampleType;
-
+  llvm::Value *FallbackPointer = nullptr;
+  llvm::Value *FallbackFormat = nullptr;
 };
 
 struct BufferDescriptor {

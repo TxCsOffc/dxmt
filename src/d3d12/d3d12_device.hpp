@@ -20,6 +20,8 @@
 #include "d3d12.h"
 #include "d3d12_command_encoder.hpp"
 #include "d3d12_descriptor_heap.hpp"
+#include "d3d12_raytracing.hpp"
+#include "d3d12_sparse.hpp"
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
 #include "airconv_public.h"
@@ -30,6 +32,7 @@
 #include "dxmt_presenter.hpp"
 #include "dxmt_texture.hpp"
 #include "log/log.hpp"
+#include <memory>
 
 #define IMPLEMENT_ME                                                                                                   \
   do {                                                                                                                 \
@@ -40,7 +43,7 @@
 
 namespace dxmt {
 
-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
+class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList7 {
 public:
   EncoderData *entry;
   size_t encoder_count;
@@ -56,13 +59,28 @@ public:
 
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
 public:
-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
+  /* filled by the queue when a present's command buffer has completed (for GetFrameStatistics) */
+  struct PresentStatistics {
+    std::atomic<uint32_t> completed{0};
+    std::atomic<int64_t> last_qpc{0};
+  };
+  virtual HRESULT Present(
+      Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
+      PresentStatistics *stats = nullptr
+  ) = 0;
+  virtual void WaitUntilGPUIdle() = 0;
 };
 
 class MTLD3D12Resource : public ID3D12Resource {
 public:
   Rc<Texture> texture;
   Rc<Buffer> buffer;
+  std::unique_ptr<SparseTilingInfo> sparse_info;
+  bool is_reserved = false;
+  bool is_sparse_fallback = false;
+  /* Depth32Float twin of an R32 color texture that receives depth resolves (Metal resolves
+   * depth only into a depth texture). Created on first use. */
+  Rc<Texture> depth_resolve_twin;
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
@@ -103,9 +121,24 @@ public:
   uint32_t UploadQwords;
   uint32_t ParameterSlots;
   uint32_t const *SlotQwordOffsets;
+  uint32_t DirectResourceHeapQwordOffset = ~0u;
+  uint32_t DirectSamplerHeapQwordOffset = ~0u;
 
   size_t NumStaticSamplers;
   uint64_t const *EncodedStaticSamplers;
+
+  /* debug: per-slot root parameter layout (filled at creation) */
+  struct DebugRange {
+    uint8_t type; // D3D12_DESCRIPTOR_RANGE_TYPE
+    uint32_t base_register, space, count, offset;
+  };
+  struct DebugParam {
+    uint8_t type;       // D3D12_ROOT_PARAMETER_TYPE
+    uint8_t visibility; // D3D12_SHADER_VISIBILITY
+    uint32_t register_, space;
+    std::vector<DebugRange> ranges;
+  };
+  std::vector<DebugParam> DebugParams;
 };
 
 class MTLD3D12CommandSignature : public ID3D12CommandSignature {
@@ -114,6 +147,8 @@ public:
   UINT UpdateRootArguments : 1;
   UINT UpdateVertexBuffers : 1;
   UINT UpdateIndexBuffer   : 1;
+  UINT ByteStride = 0;
+  UINT NumArgumentDescs = 0;
 
   WMT::Reference<WMT::RenderPipelineState> render_resolver;
   WMT::Reference<WMT::ComputePipelineState> compute_resolver;
@@ -124,6 +159,20 @@ public:
 
 class MTLD3D12QueryHeap : public ID3D12QueryHeap {
 public:
+  D3D12_QUERY_HEAP_TYPE Type;
+  UINT Count = 0;
+  /* TIMESTAMP / COPY_QUEUE_TIMESTAMP heaps: one Metal timestamp counter sample per query */
+  WMT::Reference<WMT::CounterSampleBuffer> TimestampSamples;
+  /* resolved timestamps, kTimestampResolveStride bytes per query (Metal resolves counters at 256-byte offsets) */
+  WMT::Reference<WMT::Buffer> TimestampResolved;
+  uint64_t *TimestampResolvedCpu = nullptr; /* CPU view of TimestampResolved (shared storage) */
+  /* queue submission sequence of the latest command buffer that sampled into this heap */
+  std::atomic<uint64_t> LastSampleSeq{0};
+  static constexpr uint32_t kTimestampResolveStride = 256;
+  /* OCCLUSION / BINARY_OCCLUSION heaps: Count * 8 bytes */
+  WMT::Reference<WMT::Buffer> OcclusionResults;
+  /* PIPELINE_STATISTICS heaps: Count * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) bytes */
+  WMT::Reference<WMT::Buffer> PipelineStats;
 };
 
 class MTLD3D12PipelineState : public ID3D12PipelineState {
@@ -133,6 +182,17 @@ public:
   static HRESULT
   InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
 };
+
+inline uint64_t
+DebugShaderHash(const D3D12_SHADER_BYTECODE &b) {
+  if (!b.pShaderBytecode)
+    return 0;
+  uint64_t h = 0xcbf29ce484222325ull;
+  auto *p = static_cast<const uint8_t *>(b.pShaderBytecode);
+  for (SIZE_T i = 0; i < b.BytecodeLength; i++)
+    h = (h * 0x100000001b3ull) ^ p[i];
+  return h;
+}
 
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
 public:
@@ -147,12 +207,23 @@ public:
   uint32_t forced_sample_count;
   bool is_geometry = 0;
   bool is_tess = 0;
+  bool is_conservative = false;
+  uint32_t debug_id = 0; /* DebugPsoFilter id, 0 when disabled */
+  uint64_t debug_vs_hash = 0, debug_ps_hash = 0; /* FNV-1 of the bytecode, the names of vkd3d-proton's shader dumps */
+  bool depth_bounds_test = false; /* set before Initialize; emulated in the pixel shader */
+  bool writes_depth = false;
   uint32_t tess_threads_per_patch;
 
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
 
   virtual WMT::RenderPipelineState
   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) = 0;
+
+  /* Variant whose color attachment formats match the formats actually bound
+   * in the render pass (Invalid for slots with no texture). Metal requires an
+   * exact match; D3D12 allows null RTVs and compatible view formats. */
+  virtual WMT::RenderPipelineState
+  GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology, const WMTPixelFormat *AttachmentFormats) = 0;
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
@@ -162,14 +233,71 @@ class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
 public:
   WMT::Reference<WMT::ComputePipelineState> pso;
   WMTSize threadgroup_size;
+  uint64_t debug_hash = 0; /* FNV-1 of the CS bytecode, as vkd3d-proton names its shader dumps */
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 };
 
-class MTLD3D12Device : public ID3D12Device4 {
+/* DRED settings set through D3D12GetDebugInterface before the device is created */
+struct DredEnablement {
+  D3D12_DRED_ENABLEMENT auto_breadcrumbs = D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED;
+  D3D12_DRED_ENABLEMENT page_fault = D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED;
+  D3D12_DRED_ENABLEMENT watson_dump = D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED;
+  D3D12_DRED_ENABLEMENT breadcrumb_context = D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED;
+};
+inline DredEnablement &
+GetDredEnablement() {
+  static DredEnablement e;
+  return e;
+}
+
+class MTLD3D12Device;
+HRESULT CreatePipelineLibrary(MTLD3D12Device *device, const void *blob, SIZE_T size, REFIID riid, void **library);
+HRESULT CreateShaderCacheSession(
+    MTLD3D12Device *device, const D3D12_SHADER_CACHE_SESSION_DESC *desc, REFIID riid, void **session
+);
+HRESULT CreateLifetimeTracker(MTLD3D12Device *device, ID3D12LifetimeOwner *owner, REFIID riid, void **tracker);
+HRESULT CreateProtectedResourceSession(
+    MTLD3D12Device *device, const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *desc, REFIID riid, void **session
+);
+HRESULT CreateSharedHandleForObject(IUnknown *object, const SECURITY_ATTRIBUTES *attributes, const WCHAR *name, HANDLE *handle);
+HRESULT OpenSharedObject(HANDLE handle, REFIID riid, void **object);
+HRESULT OpenSharedHandleByNameImpl(const WCHAR *name, DWORD access, HANDLE *handle);
+
+class MTLD3D12Device : public ID3D12Device10 {
 public:
+  /* Device removal (RemoveDevice, or a Metal command buffer error such as a GPU timeout): the reason is
+   * reported by GetDeviceRemovedReason/Present/Signal, and every fence completes with UINT64_MAX like on
+   * Windows, so that nothing waits forever on GPU work that will never finish. */
+  void
+  SetDeviceRemoved(HRESULT reason) {
+    HRESULT expected = S_OK;
+    if (!removed_reason_.compare_exchange_strong(expected, reason))
+      return;
+    std::lock_guard<dxmt::mutex> lock(fences_lock_);
+    for (auto f : live_fences_)
+      f->sharedEvent().signalValue(~0ull);
+  }
+  HRESULT
+  DeviceRemovedReason() const {
+    return removed_reason_.load(std::memory_order_acquire);
+  }
+  void
+  TrackFence(Fence *f, bool live) {
+    std::lock_guard<dxmt::mutex> lock(fences_lock_);
+    if (live) {
+      live_fences_.push_back(f);
+      if (DeviceRemovedReason() != S_OK)
+        f->sharedEvent().signalValue(~0ull);
+    } else {
+      live_fences_.erase(std::remove(live_fences_.begin(), live_fences_.end(), f), live_fences_.end());
+    }
+  }
+
   virtual WMT::Device GetMTLDevice() = 0;
+
+  virtual SM50_SHADER_METAL_VERSION GetShaderMetalVersion() const = 0;
 
   virtual D3D_FEATURE_LEVEL GetFeatureLevel() = 0;
 
@@ -179,11 +307,23 @@ public:
 
   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;
 
+  /* GPU resource id of a zero-filled 1x1 texture of the Metal type a D3D12 view dimension lowers to, for null
+     descriptors: D3D12 reads of a null SRV/UAV return 0, a Metal handle of 0 is undefined. `uav` selects a separate
+     set (writes to a null UAV land there, not in what null SRVs read). 0 when no such texture can be made. */
+  virtual uint64_t NullViewResourceID(bool uav, uint32_t view_dimension, DXGI_FORMAT format) = 0;
+
   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
 
   virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
+
+  virtual void CommitResidencyIfDirty(bool force_removes = false) = 0;
+
+  virtual void RecordSubmittedCmdBufSeq(uint64_t seq) = 0;
+  virtual uint64_t GetSubmittedCmdBufSeq() const = 0;
+  virtual void RecordCompletedCmdBufSeq(uint64_t seq) = 0;
+  virtual uint64_t GetCompletedCmdBufSeq() const = 0;
 
   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
 
@@ -191,10 +331,47 @@ public:
 
   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
 
+  virtual MTLD3D12AccelerationStructureRegistry &GetRTRegistry() = 0;
+
   EventListener event_listener;
 
+private:
+  std::atomic<HRESULT> removed_reason_{S_OK};
+  dxmt::mutex fences_lock_;
+  std::vector<Fence *> live_fences_;
+
+public:
+
   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+  WMT::Reference<WMT::Function> empty_fragment_function;
+  /* depth bounds test emulation for PSOs without a pixel shader: [0] single-sampled, [1] multisampled */
+  WMT::Reference<WMT::Function> depth_bounds_fragment_function[2];
+
+  WMT::Reference<WMT::ComputePipelineState> pso_accumulate_occlusion;
+  WMT::Reference<WMT::ComputePipelineState> pso_add_pipeline_stats;
+  WMT::Reference<WMT::ComputePipelineState> pso_accumulate_indirect_stats;
+  WMT::Reference<WMT::ComputePipelineState> pso_predicate_draw;
+  WMT::Reference<WMT::ComputePipelineState> pso_predicate_draw_indexed;
+  WMT::Reference<WMT::ComputePipelineState> pso_predicate_dispatch;
+  WMT::Reference<WMT::ComputePipelineState> pso_predicate_copy_buffer;
+  WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_float;
+  WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_uint;
+  WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_depth;
+  WMT::Reference<WMT::ComputePipelineState> pso_prepare_emulated_indirect_draw;
+  WMT::Reference<WMT::ComputePipelineState> pso_rt_convert_instances;
+  WMT::Reference<WMT::ComputePipelineState> pso_rt_write_u64;
+  WMT::Reference<WMT::ComputePipelineState> pso_rt_write_header;
+  WMT::Reference<WMT::ComputePipelineState> pso_fg_fix_motion_depth;
+  WMT::Reference<WMT::ComputePipelineState> pso_fg_fix_motion_color;
+  /* frame generation pacing: the CPU time of the latest interpolation and the smoothed interval between rendered
+   * frames (seconds); the swap chain keeps every presented frame on screen for half that interval */
+  std::atomic<int64_t> fg_last_qpc{0};
+  std::atomic<double> fg_frame_interval{0.0};
 };
+
+/* fragment slots used by the depth bounds test emulation */
+constexpr uint32_t kDepthBoundsTextureSlot = 30;
+constexpr uint32_t kDepthBoundsBufferSlot = 29;
 
 HRESULT
 CreateD3D12Device(IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL MinimumFeatueLevel, REFIID riid, void **ppDevice);
@@ -204,6 +381,11 @@ CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDes
 
 HRESULT
 CreateCommandAllocator(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandAllocator);
+
+HRESULT CreateClosedCommandList(
+    MTLD3D12Device *pDevice, UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid,
+    void **ppCommandList
+);
 
 HRESULT
 CreateDescriptorHeap(
@@ -225,6 +407,12 @@ CreatePlacedTexture(
     D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
 );
 
+HRESULT
+CreateReservedTexture(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+);
+
 HRESULT CreateCommittedBuffer(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
     const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
@@ -235,6 +423,12 @@ HRESULT
 CreatePlacedBuffer(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
     D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+);
+
+HRESULT
+CreateReservedBuffer(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
 );
 
 HRESULT
@@ -254,7 +448,8 @@ CreateCommandSignature(
 
 HRESULT
 CreateGraphicsPipelineState(
-    MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
+    MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
+    bool DepthBoundsTestEnable = false
 );
 
 HRESULT

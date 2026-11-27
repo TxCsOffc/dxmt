@@ -16,8 +16,11 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "d3d12_debug_stats.hpp"
 #include "config/config.hpp"
 #include "d3d12_device.hpp"
+#include "../d3d10/d3d10_blob.hpp"
+#include <cstring>
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
 #include "dxmt_format.hpp"
@@ -26,8 +29,28 @@
 #include "sha1/sha1_util.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/DXBCUtils.h"
+#include "thread.hpp"
+#include "d3d12_debug_pso.hpp"
+#include <array>
+#include <mutex>
+#include <vector>
 
 namespace dxmt {
+
+namespace {
+/* debug: DXMT_AIR_DUMP=C:\dir\ saves every compiled graphics shader as gfx_<vs|ps>_<shader hash>.metallib */
+void
+DumpCompiledAIR(const char *stage, uint64_t hash, const SM50_COMPILED_BITCODE &c) {
+  static std::string dir = env::getEnvVar("DXMT_AIR_DUMP");
+  if (dir.empty())
+    return;
+  if (FILE *f = fopen(str::format(dir, "gfx_", stage, "_", std::hex, hash, ".metallib").c_str(), "wb")) {
+    fwrite(c.Data, 1, c.Size, f);
+    fclose(f);
+  }
+}
+} // namespace
+
 
 constexpr WMTCompareFunction kCompareFunctionMap[] = {
     WMTCompareFunctionNever, // padding 0
@@ -251,10 +274,61 @@ MTLD3D12PipelineState::InitializeShader(
   return S_OK;
 }
 
+bool is_strip_topology(D3D12_PRIMITIVE_TOPOLOGY topo);
+
 class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
 protected:
   MTL_SHADER_REFLECTION ref_vs;
   MTL_SHADER_REFLECTION ref_ps;
+
+  /* color attachment state as declared by the PSO (used to derive variants) */
+  WMTColorAttachmentBlendInfo pso_colors_[8] = {};
+  bool pso_dual_source_ = false;
+
+  /* functions kept alive so attachment-format variants can be compiled later */
+  WMTRenderPipelineInfo variant_info_ = {};
+  WMT::Reference<WMT::Function> keep_vs_func_, keep_ps_func_;
+
+  /* depth bounds are emulated in the pixel shader, which needs a depth attachment to read */
+  template <typename PipelineInfo>
+  bool
+  UseDepthBounds(const PipelineInfo &info) const {
+    return depth_bounds_test && info.depth_pixel_format != WMTPixelFormatInvalid;
+  }
+
+  template <typename PipelineInfo>
+  obj_handle_t
+  DepthBoundsFallbackFunction(
+      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const PipelineInfo &info, WMT::Function fallback
+  ) {
+    if (!UseDepthBounds(info))
+      return fallback.handle;
+    return device_->depth_bounds_fragment_function[pDesc->SampleDesc.Count > 1 ? 1 : 0].handle;
+  }
+
+  struct AttachmentVariant {
+    std::array<uint32_t, 8> formats;
+    WMT::Reference<WMT::RenderPipelineState> pso[2]; // [0] non-strip, [1] strip (geometry only)
+  };
+  dxmt::mutex variant_mutex_;
+  std::vector<AttachmentVariant> variants_;
+
+  virtual WMT::Reference<WMT::RenderPipelineState>
+  CompileAttachmentVariant(const WMTColorAttachmentBlendInfo *colors, bool strip) {
+    auto info = variant_info_;
+    memcpy(info.colors, colors, sizeof(info.colors));
+    WMT::Reference<WMT::Error> err;
+    auto variant = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    if (!variant)
+      ERR("Failed to create PSO attachment variant: ", err ? err.description().getUTF8String() : "unknown");
+    return variant;
+  }
+
+  void
+  SavePSOColors(const WMTColorAttachmentBlendInfo *colors, bool dual_source) {
+    memcpy(pso_colors_, colors, sizeof(pso_colors_));
+    pso_dual_source_ = dual_source;
+  }
 
   WMT::Reference<WMT::DepthStencilState> dsso;
   WMT::Reference<WMT::DepthStencilState> dsso_depth_readonly;
@@ -307,22 +381,22 @@ public:
       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
         rt.write_mask = (rt.write_mask & ~WMTColorWriteMaskAlpha) ? WMTColorWriteMaskAll : 0;
 
-      if (renderTarget.BlendEnable) {
+      if (renderTarget.BlendEnable && renderTarget.RenderTargetWriteMask) {
         if (!any_bit_set(device_->GetMTLPixelFormatCapability(rt.pixel_format) & FormatCapability::Blend)) {
-          WARN("CreateGraphicsPipelineState: pixel format ", rt.pixel_format, " is not blendable");
-          return E_INVALIDARG;
+          WARN("CreateGraphicsPipelineState: pixel format ", rt.pixel_format, " is not blendable; disabling blend");
+        } else {
+          if (BlendFactorIsDualSource(renderTarget.SrcBlendAlpha) || BlendFactorIsDualSource(renderTarget.SrcBlend) ||
+              BlendFactorIsDualSource(renderTarget.DestBlendAlpha) || BlendFactorIsDualSource(renderTarget.DestBlend)) {
+            dual_source_blending = true;
+          }
+          rt.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
+          rt.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
+          rt.blending_enabled = renderTarget.BlendEnable;
+          rt.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
+          rt.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
+          rt.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
+          rt.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
         }
-        if (BlendFactorIsDualSource(renderTarget.SrcBlendAlpha) || BlendFactorIsDualSource(renderTarget.SrcBlend) ||
-            BlendFactorIsDualSource(renderTarget.DestBlendAlpha) || BlendFactorIsDualSource(renderTarget.DestBlend)) {
-          dual_source_blending = true;
-        }
-        rt.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
-        rt.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
-        rt.blending_enabled = renderTarget.BlendEnable;
-        rt.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
-        rt.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
-        rt.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
-        rt.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
       }
       if (i < 2)
         effective_dual_source_rtvs++;
@@ -359,7 +433,7 @@ public:
       }
     }
 
-    info.raster_sample_count = pDesc->SampleDesc.Count;
+    info.raster_sample_count = std::max<uint32_t>(1u, pDesc->SampleDesc.Count);
     info.support_indirect_command_buffers = true;
 
     info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput;
@@ -464,8 +538,12 @@ public:
     forced_sample_count = pDesc->RasterizerState.ForcedSampleCount;
   }
 
+  bool varying_link_failed_ = false;
+
   virtual HRESULT
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+    debug_vs_hash = DebugShaderHash(pDesc->VS);
+    debug_ps_hash = DebugShaderHash(pDesc->PS);
     if (pDesc->StreamOutput.NumEntries) {
       ERR("CreatePipelineState: SO not supported");
       return E_NOTIMPL;
@@ -492,12 +570,29 @@ public:
     SM50_SHADER_COMMON_DATA common;
     common.flags = {};
     common.type = SM50_SHADER_COMMON;
-    common.metal_version = SM50_SHADER_METAL_310;
+    common.metal_version = device_->GetShaderMetalVersion();
     common.next = nullptr;
+
+    /* exact width varyings: both stages get the table built from the pixel shader (SM50GetVaryingLink);
+       DXMT_EXACT_VARYINGS=0 keeps every varying a 4 component vector */
+    static bool exact_varyings_env = env::getEnvVar("DXMT_EXACT_VARYINGS") != "0";
+    bool exact_varyings = exact_varyings_env && !varying_link_failed_;
+    SM50_SHADER_VARYING_LINK_DATA varying_link;
+    bool use_varying_link = false;
+    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+      return hr;
 
     if (pDesc->VS.pShaderBytecode) {
       if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
         return hr;
+      use_varying_link = exact_varyings &&
+                         SM50GetVaryingLink(shader_vs, pDesc->PS.pShaderBytecode ? shader_ps : 0, &varying_link) == 0;
+      /* debug: DXMT_EXACT_VARYINGS=mismatch gives the vertex shader other widths than the pixel shader reads, to
+         exercise the retry below */
+      static bool mismatch_test = env::getEnvVar("DXMT_EXACT_VARYINGS") == "mismatch";
+      if (use_varying_link && mismatch_test)
+        for (uint32_t i = 0; i < varying_link.num_varyings; i++)
+          varying_link.varyings[i].width = varying_link.varyings[i].width % 4 + 1;
       SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
       data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
       data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
@@ -528,6 +623,10 @@ public:
         rootsig.bytecode_length = pDesc->VS.BytecodeLength;
       }
       rootsig.next = &data_ia_layout;
+      if (use_varying_link) {
+        varying_link.next = data_ia_layout.next;
+        data_ia_layout.next = &varying_link;
+      }
 
       SM50ShaderBitcode vs_bitcode;
 
@@ -540,9 +639,18 @@ public:
 
       SM50_COMPILED_BITCODE vs_bitcode_compiled;
       SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+      DumpCompiledAIR("vs", debug_vs_hash, vs_bitcode_compiled);
       auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
       auto vs_lib = metal.newLibrary(vs_data, err);
+      if (!vs_lib) {
+        ERR("Failed to create vs library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
       vs_func = vs_lib.newFunction("vs_main");
+      if (!vs_func) {
+        ERR("Failed to get vs_main function");
+        return E_FAIL;
+      }
     } else {
       ERR("no vertex shader");
       return E_INVALIDARG;
@@ -561,15 +669,26 @@ public:
 
       std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
 
-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
-        return hr;
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
-      data_ps.disable_depth_output = false;
+      data_ps.disable_depth_output = (info.depth_pixel_format == WMTPixelFormatInvalid);
       data_ps.unorm_output_reg_mask = 0;
       data_ps.sample_mask = pDesc->SampleMask;
       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
       data_ps.next = &common;
+      if (use_varying_link) {
+        varying_link.next = data_ps.next;
+        data_ps.next = &varying_link;
+      }
+      SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS_DATA data_db;
+      if (UseDepthBounds(info)) {
+        data_db.next = data_ps.next;
+        data_db.type = SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS;
+        data_db.depth_texture_index = kDepthBoundsTextureSlot;
+        data_db.bounds_buffer_index = kDepthBoundsBufferSlot;
+        data_db.sample_count = std::max(1u, pDesc->SampleDesc.Count);
+        data_ps.next = &data_db;
+      }
 
       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
       for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
@@ -596,22 +715,39 @@ public:
       }
       SM50_COMPILED_BITCODE ps_bitcode_compiled;
       SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+      DumpCompiledAIR("ps", debug_ps_hash, ps_bitcode_compiled);
       auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
       auto ps_lib = metal.newLibrary(ps_data, err);
+      if (!ps_lib) {
+        ERR("Failed to create ps library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
       ps_func = ps_lib.newFunction(ps_name.c_str());
     }
 
     // PSO
     {
       info.vertex_function = vs_func.handle;
-      info.fragment_function = ps_func.handle;
+      info.fragment_function = ps_func ? ps_func.handle : DepthBoundsFallbackFunction(pDesc, info, {});
 
       pso = metal.newRenderPipelineState(info, err);
 
+      if (!pso && use_varying_link) {
+        /* the exact width varyings of the two stages did not match: build it again with full vectors */
+        WARN("CreatePipelineState: exact width varyings failed (", err.description().getUTF8String(),
+             "), retrying with 4 component varyings");
+        varying_link_failed_ = true;
+        return Initialize(pDesc);
+      }
       if (!pso) {
         ERR("Failed to create PSO: ", err.description().getUTF8String());
         return E_FAIL;
       }
+
+      SavePSOColors(info.colors, dual_source_blending);
+      variant_info_ = info;
+      keep_vs_func_ = std::move(vs_func);
+      keep_ps_func_ = std::move(ps_func);
     }
 
     // DSSO
@@ -643,11 +779,28 @@ public:
     return E_NOINTERFACE;
   }
 
+  /* A cached PSO blob identifies this pipeline (DXMT magic + this object's creation number). Metal keeps the
+   * compiled pipeline in its own shader cache, so creating a pipeline with CachedPSO recompiles quickly; the blob
+   * is accepted back as is. */
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    IMPLEMENT_ME
-    return E_NOTIMPL;
+    if (!blob)
+      return E_POINTER;
+    *blob = nullptr;
+    static std::atomic<uint64_t> next_id{1};
+    if (!cached_blob_id_)
+      cached_blob_id_ = next_id.fetch_add(1);
+    ID3D10Blob *b = nullptr;
+    HRESULT hr = CreateBlobFromMalloc(16, &b);
+    if (FAILED(hr))
+      return hr;
+    auto p = static_cast<uint8_t *>(b->GetBufferPointer());
+    memcpy(p, "DXMTPSO1", 8);
+    memcpy(p + 8, &cached_blob_id_, 8);
+    *blob = b;
+    return S_OK;
   }
+  uint64_t cached_blob_id_ = 0;
 
   virtual WMT::DepthStencilState
   GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) {
@@ -679,6 +832,74 @@ public:
   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) {
     return pso;
   }
+
+  virtual WMT::RenderPipelineState
+  GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology, const WMTPixelFormat *AttachmentFormats) {
+    if (!AttachmentFormats || DebugPsoFilter::get().flag(DebugPsoFilter::kNoVariants))
+      return GetRenderPipelineVariant(Topology);
+
+    std::array<uint32_t, 8> key;
+    bool differs = false;
+    for (unsigned i = 0; i < 8; i++) {
+      uint32_t p = ORIGINAL_FORMAT(pso_colors_[i].pixel_format);
+      uint32_t a = ORIGINAL_FORMAT(AttachmentFormats[i]);
+      uint32_t k;
+      if (pso_dual_source_ && i >= 1)
+        k = p; // dual-source blending: leave the PSO layout alone
+      else if (a == WMTPixelFormatInvalid)
+        k = WMTPixelFormatInvalid; // null RTV: drop the slot
+      else if (p == WMTPixelFormatInvalid)
+        k = a; // RTV bound but PSO has no format: write-masked slot
+      else if (IsIntegerFormat((WMTPixelFormat)p) != IsIntegerFormat((WMTPixelFormat)a))
+        k = p; // incompatible shader output type, keep PSO format
+      else
+        k = a; // e.g. RGBA8Unorm PSO + RGBA8Snorm RTV: storage follows the RTV
+      key[i] = k;
+      differs |= (k != p);
+    }
+    if (!differs)
+      return GetRenderPipelineVariant(Topology);
+
+    bool strip = is_geometry && is_strip_topology(Topology);
+
+    std::lock_guard<dxmt::mutex> lock(variant_mutex_);
+    for (auto &v : variants_) {
+      if (v.formats == key)
+        return v.pso[strip] ? WMT::RenderPipelineState(v.pso[strip]) : GetRenderPipelineVariant(Topology);
+    }
+
+    WMTColorAttachmentBlendInfo colors[8];
+    memcpy(colors, pso_colors_, sizeof(colors));
+    for (unsigned i = 0; i < 8; i++) {
+      auto &rt = colors[i];
+      uint32_t p = ORIGINAL_FORMAT(pso_colors_[i].pixel_format);
+      if (key[i] == p)
+        continue;
+      if (key[i] == WMTPixelFormatInvalid) {
+        rt = {};
+        rt.pixel_format = WMTPixelFormatInvalid;
+        continue;
+      }
+      rt.pixel_format = (WMTPixelFormat)key[i];
+      if (p == WMTPixelFormatInvalid) {
+        rt.write_mask = 0;
+        rt.blending_enabled = false;
+        continue;
+      }
+      if (rt.blending_enabled &&
+          !any_bit_set(device_->GetMTLPixelFormatCapability(rt.pixel_format) & FormatCapability::Blend))
+        rt.blending_enabled = false;
+    }
+
+    AttachmentVariant v;
+    dbgstats::pso_variants++;
+    v.formats = key;
+    v.pso[0] = CompileAttachmentVariant(colors, false);
+    if (is_geometry)
+      v.pso[1] = CompileAttachmentVariant(colors, true);
+    auto &added = variants_.emplace_back(std::move(v));
+    return added.pso[strip] ? WMT::RenderPipelineState(added.pso[strip]) : GetRenderPipelineVariant(Topology);
+  }
 };
 
 bool
@@ -701,11 +922,30 @@ protected:
 
   WMT::Reference<WMT::RenderPipelineState> pso_gs_strip;
 
+  WMTMeshRenderPipelineInfo mesh_variant_info_ = {};
+  WMT::Reference<WMT::Function> keep_vsgs_[2], keep_gs_[2];
+
+  virtual WMT::Reference<WMT::RenderPipelineState>
+  CompileAttachmentVariant(const WMTColorAttachmentBlendInfo *colors, bool strip) {
+    auto info = mesh_variant_info_;
+    memcpy(info.colors, colors, sizeof(info.colors));
+    info.object_function = keep_vsgs_[strip].handle;
+    info.mesh_function = keep_gs_[strip].handle;
+    WMT::Reference<WMT::Error> err;
+    auto variant = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    if (!variant)
+      ERR("Failed to create mesh PSO attachment variant: ", err ? err.description().getUTF8String() : "unknown");
+    return variant;
+  }
+
 public:
+  using MTLD3D12GraphicsPipelineStateImpl::GetRenderPipelineVariant;
   MTLD3D12GeometryGraphicsPipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {}
 
   virtual HRESULT
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+    debug_vs_hash = DebugShaderHash(pDesc->VS);
+    debug_ps_hash = DebugShaderHash(pDesc->PS);
     if (pDesc->StreamOutput.NumEntries) {
       ERR("CreatePipelineState: SO not supported");
       return E_NOTIMPL;
@@ -730,13 +970,17 @@ public:
     SM50_SHADER_COMMON_DATA common;
     common.flags = {};
     common.type = SM50_SHADER_COMMON;
-    common.metal_version = SM50_SHADER_METAL_310;
+    common.metal_version = device_->GetShaderMetalVersion();
     common.next = nullptr;
 
-    if (pDesc->VS.pShaderBytecode && pDesc->GS.pShaderBytecode) {
+    bool conservative =
+        (pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON) &&
+        !pDesc->GS.pShaderBytecode;
+
+    if (pDesc->VS.pShaderBytecode && (pDesc->GS.pShaderBytecode || conservative)) {
       if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
         return hr;
-      if (FAILED(hr = InitializeShader(pDesc->GS, &shader_gs, &ref_gs)))
+      if (!conservative && FAILED(hr = InitializeShader(pDesc->GS, &shader_gs, &ref_gs)))
         return hr;
 
       {
@@ -780,8 +1024,8 @@ public:
           SM50ShaderBitcode vsgs_bitcode;
 
           if (SM50CompileGeometryPipelineVertex(
-                  shader_vs, shader_gs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, "vsgs_main", &vsgs_bitcode,
-                  &sm50_err
+                  shader_vs, conservative ? nullptr : shader_gs,
+                  (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, "vsgs_main", &vsgs_bitcode, &sm50_err
               )) {
             ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
             return {};
@@ -791,6 +1035,10 @@ public:
           SM50GetCompiledBitcode(vsgs_bitcode, &vsgs_bitcode_compiled);
           auto vsgs_data = WMT::MakeDispatchData(vsgs_bitcode_compiled.Data, vsgs_bitcode_compiled.Size);
           auto vsgs_lib = metal.newLibrary(vsgs_data, err);
+          if (!vsgs_lib) {
+            ERR("Failed to create vsgs library: ", err ? err.description().getUTF8String() : "unknown");
+            return {};
+          }
           return vsgs_lib.newFunction("vsgs_main");
         };
 
@@ -803,9 +1051,12 @@ public:
         if (pDesc->pRootSignature) {
           rootsig.bytecode_length =
               static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-        } else {
+        } else if (!conservative) {
           rootsig.bytecode = pDesc->GS.pShaderBytecode;
           rootsig.bytecode_length = pDesc->GS.BytecodeLength;
+        } else {
+          rootsig.bytecode = pDesc->VS.pShaderBytecode;
+          rootsig.bytecode_length = pDesc->VS.BytecodeLength;
         }
         rootsig.next = &common;
 
@@ -819,8 +1070,8 @@ public:
           SM50ShaderBitcode gs_bitcode;
 
           if (SM50CompileGeometryPipelineGeometry(
-                  shader_vs, shader_gs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, "gs_main", &gs_bitcode,
-                  &sm50_err
+                  shader_vs, conservative ? nullptr : shader_gs,
+                  (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, "gs_main", &gs_bitcode, &sm50_err
               )) {
             ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
             return {};
@@ -830,6 +1081,10 @@ public:
           SM50GetCompiledBitcode(gs_bitcode, &gs_bitcode_compiled);
           auto gs_data = WMT::MakeDispatchData(gs_bitcode_compiled.Data, gs_bitcode_compiled.Size);
           auto gs_lib = metal.newLibrary(gs_data, err);
+          if (!gs_lib) {
+            ERR("Failed to create gs library: ", err ? err.description().getUTF8String() : "unknown");
+            return {};
+          }
           return gs_lib.newFunction("gs_main");
         };
 
@@ -858,11 +1113,20 @@ public:
         return hr;
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
-      data_ps.disable_depth_output = false;
+      data_ps.disable_depth_output = (info.depth_pixel_format == WMTPixelFormatInvalid);
       data_ps.unorm_output_reg_mask = 0;
       data_ps.sample_mask = pDesc->SampleMask;
       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
       data_ps.next = &common;
+      SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS_DATA data_db;
+      if (UseDepthBounds(info)) {
+        data_db.next = data_ps.next;
+        data_db.type = SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS;
+        data_db.depth_texture_index = kDepthBoundsTextureSlot;
+        data_db.bounds_buffer_index = kDepthBoundsBufferSlot;
+        data_db.sample_count = std::max(1u, pDesc->SampleDesc.Count);
+        data_ps.next = &data_db;
+      }
 
       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
       for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
@@ -889,16 +1153,24 @@ public:
       }
       SM50_COMPILED_BITCODE ps_bitcode_compiled;
       SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+      DumpCompiledAIR("ps", debug_ps_hash, ps_bitcode_compiled);
       auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
       auto ps_lib = metal.newLibrary(ps_data, err);
+      if (!ps_lib) {
+        ERR("Failed to create ps library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
       ps_func = ps_lib.newFunction(ps_name.c_str());
     }
 
     // PSO
     auto compile_pso = [&](WMT::Function vsgs_func, WMT::Function gs_func) -> WMT::Reference<WMT::RenderPipelineState> {
+      if (!vsgs_func || !gs_func)
+        return {};
       info.object_function = vsgs_func.handle;
       info.mesh_function = gs_func.handle;
-      info.fragment_function = ps_func.handle;
+      info.fragment_function =
+          ps_func ? ps_func.handle : DepthBoundsFallbackFunction(pDesc, info, device_->empty_fragment_function);
 
       auto pso = metal.newRenderPipelineState(info, err);
 
@@ -914,11 +1186,23 @@ public:
     if (pso_gs_strip = compile_pso(vsgs_func_strip, gs_func_strip); !pso_gs_strip)
       return E_FAIL;
 
+    SavePSOColors(info.colors, dual_source_blending);
+    mesh_variant_info_ = info;
+    mesh_variant_info_.fragment_function = ps_func ? ps_func.handle
+                                                   : DepthBoundsFallbackFunction(pDesc, mesh_variant_info_,
+                                                                                 device_->empty_fragment_function);
+    keep_vsgs_[0] = std::move(vsgs_func_nonstrip);
+    keep_vsgs_[1] = std::move(vsgs_func_strip);
+    keep_gs_[0] = std::move(gs_func_nonstrip);
+    keep_gs_[1] = std::move(gs_func_strip);
+    keep_ps_func_ = std::move(ps_func);
+
     InitializeDSSO(pDesc);
 
     InitializeRasterizerState(pDesc);
 
     is_geometry = 1;
+    is_conservative = conservative;
 
     return S_OK;
   }
@@ -934,11 +1218,28 @@ protected:
   MTL_SHADER_REFLECTION ref_hs;
   MTL_SHADER_REFLECTION ref_ds;
 
+  WMTMeshRenderPipelineInfo mesh_variant_info_ = {};
+  WMT::Reference<WMT::Function> keep_vshs_, keep_ds_;
+
+  virtual WMT::Reference<WMT::RenderPipelineState>
+  CompileAttachmentVariant(const WMTColorAttachmentBlendInfo *colors, bool strip) {
+    auto info = mesh_variant_info_;
+    memcpy(info.colors, colors, sizeof(info.colors));
+    WMT::Reference<WMT::Error> err;
+    auto variant = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    if (!variant)
+      ERR("Failed to create tess PSO attachment variant: ", err ? err.description().getUTF8String() : "unknown");
+    return variant;
+  }
+
 public:
+  using MTLD3D12GraphicsPipelineStateImpl::GetRenderPipelineVariant;
   MTLD3D12TessellationGraphicsPipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {}
 
   virtual HRESULT
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+    debug_vs_hash = DebugShaderHash(pDesc->VS);
+    debug_ps_hash = DebugShaderHash(pDesc->PS);
     if (pDesc->StreamOutput.NumEntries) {
       ERR("CreatePipelineState: SO not supported");
       return E_NOTIMPL;
@@ -958,7 +1259,7 @@ public:
     SM50_SHADER_COMMON_DATA common;
     common.flags = {};
     common.type = SM50_SHADER_COMMON;
-    common.metal_version = SM50_SHADER_METAL_310;
+    common.metal_version = device_->GetShaderMetalVersion();
     common.next = nullptr;
 
     if (pDesc->VS.pShaderBytecode && pDesc->HS.pShaderBytecode && pDesc->DS.pShaderBytecode) {
@@ -1045,6 +1346,10 @@ public:
           SM50GetCompiledBitcode(vshs_bitcode, &vshs_bitcode_compiled);
           auto vshs_data = WMT::MakeDispatchData(vshs_bitcode_compiled.Data, vshs_bitcode_compiled.Size);
           auto vshs_lib = metal.newLibrary(vshs_data, err);
+          if (!vshs_lib) {
+            ERR("Failed to create vshs library: ", err ? err.description().getUTF8String() : "unknown");
+            return E_FAIL;
+          }
           vshs_func = vshs_lib.newFunction("vshs_main");
         }
 
@@ -1063,6 +1368,10 @@ public:
           SM50GetCompiledBitcode(ds_bitcode, &ds_bitcode_compiled);
           auto ds_data = WMT::MakeDispatchData(ds_bitcode_compiled.Data, ds_bitcode_compiled.Size);
           auto ds_lib = metal.newLibrary(ds_data, err);
+          if (!ds_lib) {
+            ERR("Failed to create ds library: ", err ? err.description().getUTF8String() : "unknown");
+            return E_FAIL;
+          }
           ds_func = ds_lib.newFunction("ds_main");
         }
       }
@@ -1088,11 +1397,20 @@ public:
         return hr;
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
-      data_ps.disable_depth_output = false;
+      data_ps.disable_depth_output = (info.depth_pixel_format == WMTPixelFormatInvalid);
       data_ps.unorm_output_reg_mask = 0;
       data_ps.sample_mask = pDesc->SampleMask;
       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
       data_ps.next = &common;
+      SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS_DATA data_db;
+      if (UseDepthBounds(info)) {
+        data_db.next = data_ps.next;
+        data_db.type = SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS;
+        data_db.depth_texture_index = kDepthBoundsTextureSlot;
+        data_db.bounds_buffer_index = kDepthBoundsBufferSlot;
+        data_db.sample_count = std::max(1u, pDesc->SampleDesc.Count);
+        data_ps.next = &data_db;
+      }
 
       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
       for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
@@ -1119,15 +1437,25 @@ public:
       }
       SM50_COMPILED_BITCODE ps_bitcode_compiled;
       SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+      DumpCompiledAIR("ps", debug_ps_hash, ps_bitcode_compiled);
       auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
       auto ps_lib = metal.newLibrary(ps_data, err);
+      if (!ps_lib) {
+        ERR("Failed to create ps library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
       ps_func = ps_lib.newFunction(ps_name.c_str());
     }
 
     // PSO
+    if (!vshs_func || !ds_func) {
+      ERR("Failed to get vshs_main or ds_main function");
+      return E_FAIL;
+    }
     info.object_function = vshs_func.handle;
     info.mesh_function = ds_func.handle;
-    info.fragment_function = ps_func.handle;
+    info.fragment_function =
+        ps_func ? ps_func.handle : DepthBoundsFallbackFunction(pDesc, info, device_->empty_fragment_function);
 
     pso = metal.newRenderPipelineState(info, err);
 
@@ -1135,6 +1463,12 @@ public:
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
       return E_FAIL;
     }
+
+    SavePSOColors(info.colors, dual_source_blending);
+    mesh_variant_info_ = info;
+    keep_vshs_ = std::move(vshs_func);
+    keep_ds_ = std::move(ds_func);
+    keep_ps_func_ = std::move(ps_func);
 
     InitializeDSSO(pDesc);
 
@@ -1150,23 +1484,73 @@ public:
   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) {
     return pso;
   }
+
 };
 
 HRESULT
 CreateGraphicsPipelineState(
-    MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
+    MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
+    bool DepthBoundsTestEnable
 ) {
   InitReturnPtr(ppPipelineState);
   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
-  if (pDesc->GS.pShaderBytecode)
+  if (pDesc->GS.pShaderBytecode ||
+      (pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON &&
+       !pDesc->HS.pShaderBytecode))
     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));
   else if (pDesc->HS.pShaderBytecode)
     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12TessellationGraphicsPipelineStateImpl(pDevice));
   else
     pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
+  pso->depth_bounds_test = DepthBoundsTestEnable;
+  pso->writes_depth =
+      pDesc->DepthStencilState.DepthEnable && pDesc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
   HRESULT hr = pso->Initialize(pDesc);
   if (FAILED(hr))
     return hr;
+  auto &filter = DebugPsoFilter::get();
+  if (filter.enabled()) {
+    uint32_t id = filter.nextId();
+    pso->debug_id = id;
+    auto digest = [](const D3D12_SHADER_BYTECODE &bc) -> std::string {
+      if (!bc.pShaderBytecode || bc.BytecodeLength < 20)
+        return "-";
+      char buf[17];
+      auto *p = (const uint8_t *)bc.pShaderBytecode + 4; /* DXBC container hash */
+      for (int i = 0; i < 8; i++)
+        snprintf(buf + i * 2, 3, "%02x", p[i]);
+      return buf;
+    };
+    std::string rts;
+    for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
+      auto &b = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
+      rts += str::format(" rt", i, "=", pDesc->RTVFormats[i]);
+      if (b.BlendEnable)
+        rts += str::format("[", b.SrcBlend, ",", b.DestBlend, ",", b.BlendOp, "/", b.SrcBlendAlpha, ",",
+                           b.DestBlendAlpha, ",", b.BlendOpAlpha, "]");
+      if (b.RenderTargetWriteMask != 0xf)
+        rts += str::format("m", (unsigned)b.RenderTargetWriteMask);
+    }
+    WARN("PSO#", id, " vs=", digest(pDesc->VS), " ps=", digest(pDesc->PS), pDesc->GS.pShaderBytecode ? " gs" : "",
+         pDesc->HS.pShaderBytecode ? " tess" : "", rts, " dsv=", pDesc->DSVFormat, " ms=", pDesc->SampleDesc.Count,
+         " a2c=", pDesc->BlendState.AlphaToCoverageEnable, " z=", pDesc->DepthStencilState.DepthEnable, "/",
+         (unsigned)pDesc->DepthStencilState.DepthWriteMask, "/", (unsigned)pDesc->DepthStencilState.DepthFunc,
+         " st=", pDesc->DepthStencilState.StencilEnable, " cull=", (unsigned)pDesc->RasterizerState.CullMode,
+         " il=", pDesc->InputLayout.NumElements, " topo=", (unsigned)pDesc->PrimitiveTopologyType);
+    if (!filter.dumpDir().empty()) {
+      auto dump = [&](const char *stage, const D3D12_SHADER_BYTECODE &bc) {
+        if (!bc.pShaderBytecode)
+          return;
+        auto path = str::format(filter.dumpDir(), "pso", id, "_", stage, ".bin");
+        if (FILE *f = fopen(path.c_str(), "wb")) {
+          fwrite(bc.pShaderBytecode, 1, bc.BytecodeLength, f);
+          fclose(f);
+        }
+      };
+      dump("vs", pDesc->VS);
+      dump("ps", pDesc->PS);
+    }
+  }
   return pso->QueryInterface(riid, ppPipelineState);
 };
 

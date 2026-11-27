@@ -1,3 +1,7 @@
+#include <mutex>
+#include <vector>
+#include <atomic>
+#include "util_wine_luid.hpp"
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
 #include "dxgi_options.hpp"
@@ -20,7 +24,7 @@ Com<IDXGIOutput> CreateOutput(IMTLDXGIAdapter *pAadapter, HMONITOR monitor, Dxgi
 
 LUID GetAdapterLuid(WMT::Device device) {
     // NOTE: use big-endian registryID, be consistent with MVK
-  return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+  return WineAdapterLuid(device.registryID());
 }
 
 class MTLDXGIAdapter : public MTLDXGIObject<IMTLDXGIAdapter> {
@@ -177,8 +181,19 @@ public:
       pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize() / 2; // FIXME: use a more appropriate value
     else
       pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize();
+    if (options_.maxDeviceMemory && pDesc->DedicatedVideoMemory > options_.maxDeviceMemory)
+      pDesc->DedicatedVideoMemory = options_.maxDeviceMemory;
     pDesc->DedicatedSystemMemory = 0;
-    pDesc->SharedSystemMemory = 0;
+    /* like Windows (and D3DMetal: 24575 MB on a 48 GB working set): half of the memory is shared system memory */
+    pDesc->SharedSystemMemory = device_.recommendedMaxWorkingSetSize() / 2;
+    if (options_.maxSharedMemory && pDesc->SharedSystemMemory > options_.maxSharedMemory)
+      pDesc->SharedSystemMemory = options_.maxSharedMemory;
+    {
+      static std::atomic<uint32_t> logged{0};
+      if (logged.fetch_add(1) < 2)
+        WARN("DXGIAdapter::GetDesc: dedicated video ", pDesc->DedicatedVideoMemory >> 20, " MB, dedicated system ",
+             pDesc->DedicatedSystemMemory >> 20, " MB, shared ", pDesc->SharedSystemMemory >> 20, " MB");
+    }
     pDesc->AdapterLuid = GetAdapterLuid(device_);
     pDesc->Flags = DXGI_ADAPTER_FLAG3_NONE;
     pDesc->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -244,11 +259,21 @@ public:
       return E_INVALIDARG;
 
     // we don't actually care about MemorySegmentGroup
-    pVideoMemoryInfo->Budget = device_.recommendedMaxWorkingSetSize();
+    /* 90% of Metal's recommended working set, like the KosmicKrisp fix: with a smaller budget
+     * Forza streams reduced car LODs (tyres without rubber). */
+    pVideoMemoryInfo->Budget = device_.recommendedMaxWorkingSetSize() / 10 * 9;
+    if (options_.maxVideoMemoryBudget && pVideoMemoryInfo->Budget > options_.maxVideoMemoryBudget)
+      pVideoMemoryInfo->Budget = options_.maxVideoMemoryBudget;
     pVideoMemoryInfo->CurrentUsage = device_.currentAllocatedSize();
-    pVideoMemoryInfo->AvailableForReservation = 0;
+    pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;
     pVideoMemoryInfo->CurrentReservation =
         mem_reserved_[uint32_t(MemorySegmentGroup)];
+    {
+      static std::atomic<uint32_t> logged{0};
+      if (logged.fetch_add(1) < 4)
+        WARN("DXGIAdapter::QueryVideoMemoryInfo(group ", uint32_t(MemorySegmentGroup), "): budget ",
+             pVideoMemoryInfo->Budget >> 20, " MB, usage ", pVideoMemoryInfo->CurrentUsage >> 20, " MB");
+    }
     return S_OK;
   }
 
@@ -266,15 +291,63 @@ public:
     return S_OK;
   }
 
+  /* Budget change notifications: a watcher thread re-reads the budget every 500 ms and sets each registered
+   * event when it changed (by more than 1%), as the OS does when the video memory manager rebalances. */
   HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(
       HANDLE event, DWORD *cookie) override {
-    *cookie = 0;
+    if (!event || !cookie)
+      return DXGI_ERROR_INVALID_CALL;
+    HANDLE dup = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+      return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(budget_mutex_);
+    *cookie = ++budget_cookie_;
+    budget_events_.push_back({*cookie, dup});
+    if (!budget_thread_) {
+      DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+      QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+      budget_last_ = info.Budget;
+      AddRef();
+      budget_thread_ = CreateThread(nullptr, 0, &BudgetWatcher, this, 0, nullptr);
+    }
     return S_OK;
   }
 
   void STDMETHODCALLTYPE
   UnregisterVideoMemoryBudgetChangeNotification(DWORD cookie) override {
-    // no op
+    std::lock_guard<std::mutex> lock(budget_mutex_);
+    for (auto it = budget_events_.begin(); it != budget_events_.end(); ++it) {
+      if (it->first == cookie) {
+        CloseHandle(it->second);
+        budget_events_.erase(it);
+        break;
+      }
+    }
+  }
+
+  static DWORD WINAPI
+  BudgetWatcher(void *ctx) {
+    auto self = static_cast<MTLDXGIAdapter *>(ctx);
+    for (;;) {
+      Sleep(500);
+      DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+      if (FAILED(self->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        continue;
+      std::lock_guard<std::mutex> lock(self->budget_mutex_);
+      if (self->budget_events_.empty()) {
+        self->budget_thread_ = nullptr;
+        break;
+      }
+      uint64_t last = self->budget_last_;
+      uint64_t diff = info.Budget > last ? info.Budget - last : last - info.Budget;
+      if (diff * 100 > last) {
+        self->budget_last_ = info.Budget;
+        for (auto &e : self->budget_events_)
+          SetEvent(e.second);
+      }
+    }
+    self->Release();
+    return 0;
   }
 
   WMT::Device STDMETHODCALLTYPE GetMTLDevice() final { return device_; }
@@ -286,6 +359,11 @@ private:
   Com<IDXGIFactory> factory_;
   DxgiOptions options_;
   uint64_t mem_reserved_[2] = {0, 0};
+  std::mutex budget_mutex_;
+  std::vector<std::pair<DWORD, HANDLE>> budget_events_;
+  DWORD budget_cookie_ = 0;
+  HANDLE budget_thread_ = nullptr;
+  uint64_t budget_last_ = 0;
 };
 
 Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,

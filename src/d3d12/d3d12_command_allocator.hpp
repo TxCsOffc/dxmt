@@ -50,6 +50,9 @@ struct IndirectComputeCommandData {
   uint32_t tgsize_x;
   uint32_t tgsize_y;
   uint32_t tgsize_z;
+  uint64_t predication_buffer;
+  uint32_t predication_op;
+  uint32_t predication_pad;
 };
 
 struct IndirectRenderCommandData {
@@ -65,6 +68,9 @@ struct IndirectRenderCommandData {
   uint64_t index_buffer;
   DXGI_FORMAT index_buffer_format;
   uint32_t vertex_argbuf_stride;
+  uint64_t predication_buffer;
+  uint32_t predication_op;
+  uint32_t predication_pad;
 };
 
 class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
@@ -77,10 +83,19 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   void *cpu_heap_ = nullptr;
   size_t cpu_heap_offset_;
 
+  struct SpilledGpuHeap {
+    void *ptr;
+    WMT::Reference<WMT::Buffer> buffer;
+  };
+  std::vector<SpilledGpuHeap> spilled_gpu_heaps_;
   WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
   void *gpu_heap_ = nullptr;
   size_t gpu_heap_offset_;
   uint64_t gpu_heap_buffer_address_;
+
+  static constexpr uint32_t kMaxVisibilitySlots = 4096;
+  WMT::Reference<WMT::Buffer> visibility_buffer_;
+  uint32_t visibility_slot_cursor_ = 0;
 
   EncoderData *encoder_last;
   EncoderData *encoder_current;
@@ -88,12 +103,25 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
 
   small_vector<EncoderData, 64> encoder_lists_;
 
-  small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
+  /* indirect command buffers: the ones this allocator's lists use, and the ones a reset freed for reuse (creating one
+     is a Metal object per ExecuteIndirect per frame otherwise) */
+  struct PooledICB {
+    uint64_t key;
+    uint64_t max_count;
+    uint64_t gpu_resource_id;
+    WMT::Reference<WMT::IndirectCommandBuffer> icb;
+  };
+  std::vector<PooledICB> icb_;
+  std::vector<PooledICB> icb_pool_;
+  WMT::IndirectCommandBuffer AcquireICB(WMTIndirectCommandBufferInfo &info, size_t MaxCount, WMTResourceOptions options);
+  /* Metal objects whose handles recorded commands use (acceleration structures that a later rebuild may replace):
+   * released when the allocator is reset, i.e. after the GPU has finished its command lists */
+  std::vector<WMT::Reference<WMT::Object>> keep_alive_;
 
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;
 
-  RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator_;
+  RingBumpState<GpuPrivateBufferBlockAllocator, kStagingBlockSizeForCopyTemp> copy_temp_allocator_;
   uint64_t copy_temp_version_;
 
 public:
@@ -102,9 +130,27 @@ public:
   ~MTLD3D12CommandAllocatorImpl() {
     free(cpu_heap_);
     cpu_heap_ = nullptr;
+    for (auto &s : spilled_gpu_heaps_) {
+      if (s.buffer)
+        device_->UnregisterResidency(s.buffer);
+      s.buffer = {};
+      free(s.ptr);
+    }
+    spilled_gpu_heaps_.clear();
+    if (gpu_heap_buffer_)
+      device_->UnregisterResidency(gpu_heap_buffer_);
     gpu_heap_buffer_ = {};
+    if (visibility_buffer_)
+      device_->UnregisterResidency(visibility_buffer_);
+    visibility_buffer_ = {};
     free(gpu_heap_);
     gpu_heap_ = nullptr;
+  }
+
+  uint32_t AllocateVisibilitySlot() {
+    if (visibility_slot_cursor_ >= kMaxVisibilitySlots)
+      return UINT32_MAX;
+    return visibility_slot_cursor_++;
   }
 
   HRESULT
@@ -173,9 +219,13 @@ public:
   T *
   AllocatePass() {
     auto p = (new (AllocateCPUHeap(sizeof(T), alignof(T))) T());
+    p->label = pass_label_;
     encoder_current = p;
     return p;
   };
+
+  /* label for passes allocated from now on (the innermost open PIX event of the recording command list) */
+  const char *pass_label_ = nullptr;
 
   template <typename T>
   T *
@@ -219,6 +269,18 @@ public:
     return *storage;
   }
 
+  template <typename cmd_struct>
+  cmd_struct &
+  EncodeASCommand() {
+    assert(encoder_current->type == EncoderType::AccelerationStructure);
+    auto encoder = static_cast<AccelerationStructureEncoderData *>(encoder_current);
+    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
+    encoder->cmd_tail->next.set(storage);
+    encoder->cmd_tail = (wmtcmd_base *)storage;
+    storage->next.set(nullptr);
+    return *storage;
+  }
+
   std::tuple<void *, size_t>
   AllocateGPUHeap(size_t Length, size_t Alignment) {
     if (!Length)
@@ -239,7 +301,7 @@ public:
 
   IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
 
-  IndirectRenderCommandData *EncodeIndirectRenderCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount);
+  IndirectRenderCommandData *EncodeIndirectRenderCommand(MTLD3D12CommandSignature *pCmdSig, WMT::RenderPipelineState RestorePSO, size_t MaxCount);
 };
 
 } // namespace dxmt

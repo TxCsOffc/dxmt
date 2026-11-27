@@ -277,6 +277,10 @@ public:
 
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
+  Rc<TextureAllocation> allocateSparse(
+      Flags<TextureAllocationFlag> flags, WMTSparsePageSize page_size, uint32_t &first_mip_in_tail,
+      uint64_t &tail_size_in_bytes
+  );
   Rc<TextureAllocation> import(mach_port_t mach_port);
 
   TextureView &view(TextureViewKey key);

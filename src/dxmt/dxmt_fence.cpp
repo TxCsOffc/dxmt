@@ -54,7 +54,7 @@ EventListener::~EventListener() {
 
 void
 EventListener::setEventOnValue(Fence const *fence, HANDLE event, uint64_t value) {
-  MTLSharedEvent_setWin32EventAtValue(fence->sharedEvent().handle, shared_event_listener_, event, value);
+  MTLSharedEvent_setWin32EventAtValue(fence->sharedEvent().handle, shared_event_listener_, event, fence->toMetal(value));
 }
 
 }; // namespace dxmt

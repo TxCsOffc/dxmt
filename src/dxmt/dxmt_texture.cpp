@@ -19,6 +19,7 @@
 #include "dxmt_texture.hpp"
 #include "dxmt_residency.hpp"
 #include "wsi_platform.hpp"
+#include "log/log.hpp"
 #include <atomic>
 #include <cassert>
 
@@ -109,8 +110,45 @@ Texture::prepareAllocationViews(TextureAllocation *allocation) {
   allocation->version_ = version_;
 }
 
+namespace {
+bool
+IsSRGBTwin(WMTPixelFormat a, WMTPixelFormat b) {
+  auto pair = [](WMTPixelFormat x, WMTPixelFormat y, WMTPixelFormat p, WMTPixelFormat q) {
+    return (x == p && y == q) || (x == q && y == p);
+  };
+  return pair(a, b, WMTPixelFormatRGBA8Unorm, WMTPixelFormatRGBA8Unorm_sRGB) ||
+         pair(a, b, WMTPixelFormatBGRA8Unorm, WMTPixelFormatBGRA8Unorm_sRGB) ||
+         pair(a, b, WMTPixelFormatBC1_RGBA, WMTPixelFormatBC1_RGBA_sRGB) ||
+         pair(a, b, WMTPixelFormatBC2_RGBA, WMTPixelFormatBC2_RGBA_sRGB) ||
+         pair(a, b, WMTPixelFormatBC3_RGBA, WMTPixelFormatBC3_RGBA_sRGB) ||
+         pair(a, b, WMTPixelFormatBC7_RGBAUnorm, WMTPixelFormatBC7_RGBAUnorm_sRGB);
+}
+} // namespace
+
 TextureViewKey
-Texture::createView(TextureViewDescriptor const &descriptor) {
+Texture::createView(TextureViewDescriptor const &descriptor_in) {
+  /* Metal views a depth texture only in a depth format: a color view of the same size
+   * (R32_FLOAT of an R32_TYPELESS depth buffer) is made in the texture's own format. */
+  TextureViewDescriptor descriptor = descriptor_in;
+  {
+    auto tex_fmt = info_.pixel_format;
+    auto base = WMTPixelFormat(ORIGINAL_FORMAT(descriptor.format));
+    bool tex_depth = tex_fmt == WMTPixelFormatDepth32Float || tex_fmt == WMTPixelFormatDepth16Unorm;
+    bool view_depth = base == WMTPixelFormatDepth32Float || base == WMTPixelFormatDepth16Unorm ||
+                      base == WMTPixelFormatDepth32Float_Stencil8 || base == WMTPixelFormatX32_Stencil8 ||
+                      base == WMTPixelFormatStencil8;
+    if (tex_depth && !view_depth && base != tex_fmt)
+      descriptor.format = WMTPixelFormat(uint32_t(tex_fmt) | (uint32_t(descriptor.format) ^ uint32_t(base)));
+    /* a texture without PixelFormatView (losslessly compressed, d3d12_texture.cpp) can only be viewed in its own
+       format or its sRGB twin: report anything else, it would read wrong data */
+    auto view_base = WMTPixelFormat(ORIGINAL_FORMAT(descriptor.format));
+    if (!(info_.usage & WMTTextureUsagePixelFormatView) && view_base != tex_fmt && !IsSRGBTwin(view_base, tex_fmt)) {
+      static std::atomic<uint32_t> reported{0};
+      if (reported.fetch_add(1) < 16)
+        ERR("Texture::createView: view format ", view_base, " of a texture in format ", tex_fmt,
+            " created without PixelFormatView");
+    }
+  }
   std::unique_lock<dxmt::shared_mutex> lock(mutex_);
   unsigned i = 0;
   for (; i < version_; i++) {
@@ -220,6 +258,22 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
   info.options = options;
   flags.set(TextureAllocationFlag::AllocatedOnHeap);
   return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
+}
+
+Rc<TextureAllocation>
+Texture::allocateSparse(
+    Flags<TextureAllocationFlag> flags, WMTSparsePageSize page_size, uint32_t &first_mip_in_tail,
+    uint64_t &tail_size_in_bytes
+) {
+  WMTTextureInfo info = info_;
+  info.mach_port = 0;
+  info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
+  flags.set(TextureAllocationFlag::GpuPrivate);
+  flags.set(TextureAllocationFlag::NoTracking);
+  auto texture = device_.newPlacementSparseTexture(info, page_size, first_mip_in_tail, tail_size_in_bytes);
+  if (!texture)
+    return nullptr;
+  return new TextureAllocation(this, std::move(texture), info, flags);
 }
 
 Rc<TextureAllocation>

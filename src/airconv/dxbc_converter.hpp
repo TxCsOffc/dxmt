@@ -29,6 +29,7 @@ struct ResourceRange {
   uint32_t lower_bound;
   uint32_t size;
   uint32_t space;
+  bool direct_heap = false;
 };
 
 struct ShaderResourceViewInfo {
@@ -104,6 +105,7 @@ public:
   bool output_control_point_read = false;
   bool use_msad = false;
   bool use_samplepos = false;
+  bool use_raytracing = false;
   std::vector<PhaseInfo> phases;
   uint32_t pull_mode_reg_mask = 0;
 };
@@ -198,6 +200,17 @@ struct io_binding_map {
   llvm::Value *mesh = nullptr;
   std::function<void()> call_emit;
   std::function<void()> call_cut;
+
+  // raytracing VA lookup table (device const ulong *) and [[visible]] RT state
+  llvm::Value *rt_va_table = nullptr;
+  llvm::Value *rt_state = nullptr;
+  llvm::Value *rt_global_rootsig = nullptr;
+  llvm::Value *rt_static_samplers = nullptr;
+  llvm::Value *rt_vft_wrap = nullptr;
+  /* TraceRay in a closest hit / miss shader: nested in another trace, which it must leave as it was */
+  bool rt_nested_trace = false;
+  // values for the DXIL function's parameters (payload / attributes of an RT export), thread i8*
+  std::vector<llvm::Value *> rt_entry_args;
 };
 
 struct context {
@@ -258,6 +271,8 @@ struct SignatureContext {
   uint32_t pull_mode_reg_mask;
   uint32_t unorm_output_reg_mask;
   uint32_t pso_sample_mask;
+  /* exact width varyings (SM50_SHADER_VARYING_LINK), null without */
+  const SM50_SHADER_VARYING_LINK_DATA *varying_link;
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];
 
@@ -274,7 +289,8 @@ struct SignatureContext {
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
       unorm_output_reg_mask(0),
-      pso_sample_mask(0xffffffff) {
+      pso_sample_mask(0xffffffff),
+      varying_link(nullptr) {
     memset(pixel_formats, 0, sizeof(pixel_formats));
   };
 };
@@ -327,6 +343,10 @@ public:
 
   bool isSystemValue() const {
     return system_value_ != microsoft::D3D10_SB_NAME_UNDEFINED;
+  }
+
+  microsoft::D3D10_SB_NAME systemValue() const {
+    return system_value_;
   }
 
   RegisterComponentType componentType() const {
@@ -427,6 +447,13 @@ std::unique_ptr<BindingMap> setup_binding_rootsig(
     uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS
 );
 
+std::unique_ptr<BindingMap> setup_binding_rt_rootsig(
+    const ShaderInfo *shader_info, llvm::Module &module,
+    const void *global_rs_bytecode, size_t global_rs_length,
+    const void *local_rs_bytecode, size_t local_rs_length,
+    uint32_t rt_state_arg_idx = 0, uint32_t global_rs_arg_idx = 1, uint32_t static_sampler_arg_idx = 2
+);
+
 void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
 
 void setup_temp_register(
@@ -448,6 +475,12 @@ llvm::Error convert_dxbc_geometry_shader(
 llvm::Error convert_dxbc_vertex_for_geometry_shader(
   const SM50ShaderInternal *pShaderInternal, const char *name,
   const SM50ShaderInternal *pGeometryStage,
+  llvm::LLVMContext &context, llvm::Module &module,
+  SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+);
+
+llvm::Error convert_conservative_mesh_shader(
+  const SM50ShaderInternal *pVertexStage, const char *name,
   llvm::LLVMContext &context, llvm::Module &module,
   SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
 );

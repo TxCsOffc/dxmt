@@ -89,6 +89,17 @@ template <> struct MetadataValue<bool> {
   }
 };
 
+template <> struct MetadataValue<const llvm::Value *> {
+  static llvm::Expected<const llvm::Value *>
+  get(const llvm::Metadata *md) {
+    if (!md)
+      return nullptr;
+    if (const auto *m = llvm::dyn_cast<llvm::ValueAsMetadata>(md))
+      return m->getValue();
+    return metadata_error("expected value metadata");
+  }
+};
+
 struct Ignore {};
 
 template <> struct MetadataValue<Ignore> {

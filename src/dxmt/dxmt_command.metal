@@ -18,6 +18,7 @@
  */
 
 #include <metal_common>
+#include <metal_integer>
 #include <metal_texture>
 #include <metal_math>
 #include "dxmt_command_constants.hpp"
@@ -652,4 +653,558 @@ struct DXMTClearUintMetadata {
 
 [[kernel]] void tile_barrier(ushort2 pos [[thread_position_in_threadgroup]]) {
   // empty
+}
+
+struct DXMTOcclusionAccumParams {
+  uint vis_slot;
+  uint dst_index;
+  uint is_binary;
+  uint is_first_segment;
+  uint has_samples;
+};
+
+[[kernel]] void cs_accumulate_occlusion(
+    device const ulong *vis_buf [[buffer(0)]],
+    device ulong *dst_heap [[buffer(1)]],
+    constant DXMTOcclusionAccumParams &p [[buffer(2)]]
+) {
+  ulong val = p.has_samples ? vis_buf[p.vis_slot] : 0ul;
+  if (p.is_binary) {
+    ulong b = val ? 1ul : 0ul;
+    dst_heap[p.dst_index] = p.is_first_segment ? b : ((dst_heap[p.dst_index] | b) ? 1ul : 0ul);
+  } else {
+    dst_heap[p.dst_index] = p.is_first_segment ? val : (dst_heap[p.dst_index] + val);
+  }
+}
+
+struct DXMTPipelineStatsAddParams {
+  uint dst_index;
+  uint vis_slot;
+  uint has_vis_samples;
+  uint is_first_segment;
+  ulong fields[11];
+};
+
+[[kernel]] void cs_add_pipeline_stats(
+    device const ulong *vis_buf [[buffer(0)]],
+    device ulong *dst_heap [[buffer(1)]],
+    constant DXMTPipelineStatsAddParams &p [[buffer(2)]]
+) {
+  uint base = p.dst_index * 11u;
+  ulong ps_extra = p.has_vis_samples ? vis_buf[p.vis_slot] : 0ul;
+  for (uint i = 0; i < 11u; i++) {
+    ulong v = p.fields[i] + (i == 7u ? ps_extra : 0ul);
+    dst_heap[base + i] = p.is_first_segment ? v : (dst_heap[base + i] + v);
+  }
+}
+
+struct DXMTIndirectStatsParams {
+  uint dst_index;
+  uint cmd_type;
+  uint max_count;
+  uint arg_stride;
+  uint topo_kind;
+  uint cp_count;
+  uint is_gs;
+  uint is_tess;
+  uint tg_x;
+  uint tg_y;
+  uint tg_z;
+  uint has_count_buf;
+};
+
+[[kernel]] void cs_accumulate_indirect_stats(
+    device const uchar *arg_buf [[buffer(0)]],
+    device const uint *count_buf [[buffer(1)]],
+    device ulong *dst_heap [[buffer(2)]],
+    constant DXMTIndirectStatsParams &p [[buffer(3)]]
+) {
+  uint count = p.has_count_buf ? min(count_buf[0], p.max_count) : p.max_count;
+  ulong ia_v = 0, ia_p = 0, vs = 0, gs = 0, gp = 0, hs = 0, ds = 0, cs = 0;
+  for (uint i = 0; i < count; i++) {
+    device const uint *a = reinterpret_cast<device const uint *>(arg_buf + ulong(i) * p.arg_stride);
+    if (p.cmd_type == 2u) {
+      cs += ulong(a[0]) * ulong(a[1]) * ulong(a[2]) * ulong(p.tg_x) * ulong(p.tg_y) * ulong(p.tg_z);
+    } else {
+      ulong v_per_inst = a[0];
+      ulong inst = a[1];
+      ulong verts = v_per_inst * inst;
+      ulong prims = 0;
+      if (p.topo_kind == 0u) prims = (v_per_inst / 3ul) * inst;
+      else if (p.topo_kind == 1u) prims = (v_per_inst >= 2ul ? v_per_inst - 2ul : 0ul) * inst;
+      else if (p.topo_kind == 2u) prims = (v_per_inst / 2ul) * inst;
+      else if (p.topo_kind == 3u) prims = (v_per_inst >= 1ul ? v_per_inst - 1ul : 0ul) * inst;
+      else if (p.topo_kind == 4u) prims = verts;
+      else if (p.topo_kind == 5u && p.cp_count > 0u) prims = (v_per_inst / p.cp_count) * inst;
+      ia_v += verts;
+      ia_p += prims;
+      vs += verts;
+      if (p.is_gs) { gs += prims; gp += prims; }
+      if (p.is_tess) { hs += prims; ds += verts; }
+    }
+  }
+  uint base = p.dst_index * 11u;
+  dst_heap[base + 0] += ia_v;
+  dst_heap[base + 1] += ia_p;
+  dst_heap[base + 2] += vs;
+  dst_heap[base + 3] += gs;
+  dst_heap[base + 4] += gp;
+  dst_heap[base + 5] += ia_p;
+  dst_heap[base + 6] += ia_p;
+  dst_heap[base + 8] += hs;
+  dst_heap[base + 9] += ds;
+  dst_heap[base + 10] += cs;
+}
+
+struct DXMTPredicateDrawParams {
+  uint a0, a1, a2, a3, a4;
+  uint pred_op;
+};
+
+static inline bool dxmt_pred_skip(device const ulong *pred_buf, uint pred_op) {
+  ulong val = pred_buf[0];
+  return (pred_op == 0u) ? (val == 0ul) : (val != 0ul);
+}
+
+[[kernel]] void cs_predicate_draw(
+    device const ulong *pred_buf [[buffer(0)]],
+    device uint *out_args [[buffer(1)]],
+    constant DXMTPredicateDrawParams &p [[buffer(2)]]
+) {
+  bool skip = dxmt_pred_skip(pred_buf, p.pred_op);
+  out_args[0] = p.a0;
+  out_args[1] = skip ? 0u : p.a1;
+  out_args[2] = p.a2;
+  out_args[3] = p.a3;
+}
+
+[[kernel]] void cs_predicate_draw_indexed(
+    device const ulong *pred_buf [[buffer(0)]],
+    device uint *out_args [[buffer(1)]],
+    constant DXMTPredicateDrawParams &p [[buffer(2)]]
+) {
+  bool skip = dxmt_pred_skip(pred_buf, p.pred_op);
+  out_args[0] = p.a0;
+  out_args[1] = skip ? 0u : p.a1;
+  out_args[2] = p.a2;
+  out_args[3] = p.a3;
+  out_args[4] = p.a4;
+}
+
+[[kernel]] void cs_predicate_dispatch(
+    device const ulong *pred_buf [[buffer(0)]],
+    device uint *out_args [[buffer(1)]],
+    constant DXMTPredicateDrawParams &p [[buffer(2)]]
+) {
+  bool skip = dxmt_pred_skip(pred_buf, p.pred_op);
+  out_args[0] = skip ? 0u : p.a0;
+  out_args[1] = skip ? 0u : p.a1;
+  out_args[2] = skip ? 0u : p.a2;
+}
+
+[[kernel]] void cs_predicate_copy_buffer(
+    device const ulong *pred_buf [[buffer(0)]],
+    device const uchar *src [[buffer(1)]],
+    device uchar *dst [[buffer(2)]],
+    constant DXMTPredicateDrawParams &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+  if (dxmt_pred_skip(pred_buf, p.pred_op))
+    return;
+  ulong count = ulong(p.a0) | (ulong(p.a1) << 32);
+  ulong base = ulong(gid) * 16ul;
+  for (uint k = 0; k < 16u && (base + k) < count; k++) {
+    dst[base + k] = src[base + k];
+  }
+}
+
+struct DXMTResolveMSAARegionParams {
+  uint src_x, src_y, dst_x, dst_y;
+  uint width, height;
+  uint mode;
+  uint _pad;
+};
+
+[[kernel]] void cs_resolve_msaa_float(
+    texture2d_ms<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant DXMTResolveMSAARegionParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= p.width || gid.y >= p.height)
+    return;
+  uint samples = src.get_num_samples();
+  uint2 sc = uint2(p.src_x + gid.x, p.src_y + gid.y);
+  float4 acc = src.read(sc, 0);
+  if (p.mode == 0u) {
+    for (uint s = 1; s < samples; s++)
+      acc += src.read(sc, s);
+    acc /= float(max(samples, 1u));
+  } else if (p.mode == 1u) {
+    for (uint s = 1; s < samples; s++)
+      acc = min(acc, src.read(sc, s));
+  } else {
+    for (uint s = 1; s < samples; s++)
+      acc = max(acc, src.read(sc, s));
+  }
+  dst.write(acc, uint2(p.dst_x + gid.x, p.dst_y + gid.y));
+}
+
+[[kernel]] void cs_resolve_msaa_uint(
+    texture2d_ms<uint, access::read> src [[texture(0)]],
+    texture2d<uint, access::write> dst [[texture(1)]],
+    constant DXMTResolveMSAARegionParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= p.width || gid.y >= p.height)
+    return;
+  uint samples = src.get_num_samples();
+  uint2 sc = uint2(p.src_x + gid.x, p.src_y + gid.y);
+  uint4 acc = src.read(sc, 0);
+  if (p.mode == 1u) {
+    for (uint s = 1; s < samples; s++)
+      acc = min(acc, src.read(sc, s));
+  } else if (p.mode == 2u) {
+    for (uint s = 1; s < samples; s++)
+      acc = max(acc, src.read(sc, s));
+  }
+  dst.write(acc, uint2(p.dst_x + gid.x, p.dst_y + gid.y));
+}
+
+[[kernel]] void cs_resolve_msaa_depth(
+    depth2d_ms<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant DXMTResolveMSAARegionParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= p.width || gid.y >= p.height)
+    return;
+  uint samples = src.get_num_samples();
+  uint2 sc = uint2(p.src_x + gid.x, p.src_y + gid.y);
+  float acc = src.read(sc, 0);
+  if (p.mode == 0u) {
+    for (uint s = 1; s < samples; s++)
+      acc += src.read(sc, s);
+    acc /= float(max(samples, 1u));
+  } else if (p.mode == 1u) {
+    for (uint s = 1; s < samples; s++)
+      acc = min(acc, src.read(sc, s));
+  } else {
+    for (uint s = 1; s < samples; s++)
+      acc = max(acc, src.read(sc, s));
+  }
+  dst.write(float4(acc, acc, acc, acc), uint2(p.dst_x + gid.x, p.dst_y + gid.y));
+}
+
+struct DXMTPrepareEmulatedIndirectParams {
+  ulong index_buf_va;
+  uint cmd_index;
+  uint is_indexed;
+  uint divisor;
+  uint is_tess;
+  uint index_fmt;
+  uint max_count;
+  uint has_count_buf;
+  uint has_pred_buf;
+  uint pred_op;
+};
+
+struct DXMTDynIBArgs {
+  uint vertex_or_idx_count;
+  uint instance_count;
+  uint start_vertex_or_idx;
+  int base_vertex;
+  uint start_instance;
+  uint index_format;
+  ulong index_buffer;
+};
+
+[[kernel]] void cs_prepare_emulated_indirect_draw(
+    device const uint *in_args [[buffer(0)]],
+    device const uint *count_buf [[buffer(1)]],
+    device const ulong *pred_buf [[buffer(2)]],
+    device DXMTDynIBArgs *out_dyn_args [[buffer(3)]],
+    device uint *out_mesh_tg [[buffer(4)]],
+    constant DXMTPrepareEmulatedIndirectParams &p [[buffer(5)]]
+) {
+  uint actual_count = p.has_count_buf ? min(count_buf[0], p.max_count) : p.max_count;
+  bool skip = (p.cmd_index >= actual_count);
+  if (!skip && p.has_pred_buf) {
+    ulong pv = pred_buf[0];
+    skip = (p.pred_op == 0u) ? (pv == 0ul) : (pv != 0ul);
+  }
+  uint v_count = in_args[0];
+  uint inst_count = in_args[1];
+  uint start_loc = in_args[2];
+  int base_v = p.is_indexed ? int(in_args[3]) : 0;
+  uint start_inst = p.is_indexed ? in_args[4] : in_args[3];
+
+  out_dyn_args[0].vertex_or_idx_count = v_count;
+  out_dyn_args[0].instance_count = inst_count;
+  out_dyn_args[0].start_vertex_or_idx = start_loc;
+  out_dyn_args[0].base_vertex = base_v;
+  out_dyn_args[0].start_instance = start_inst;
+  out_dyn_args[0].index_format = p.index_fmt;
+  out_dyn_args[0].index_buffer = p.index_buf_va;
+
+  if (skip || v_count == 0u || inst_count == 0u) {
+    out_mesh_tg[0] = 0u;
+    out_mesh_tg[1] = 0u;
+    out_mesh_tg[2] = 0u;
+  } else {
+    uint div = max(p.divisor, 1u);
+    uint gx = p.is_tess ? (((v_count / div) > 0u) ? (v_count / div) : 1u) : (((v_count - 1u) / div) + 1u);
+    out_mesh_tg[0] = gx;
+    out_mesh_tg[1] = inst_count;
+    out_mesh_tg[2] = 1u;
+  }
+}
+
+struct DXMTRTConvertInstancesParams {
+  uint max_instances;
+  uint is_array_of_ptrs;
+  uint has_sidecar;
+  uint _pad;
+};
+
+static inline ulong dxmt_va_lookup(device const ulong2 *va_table, ulong va) {
+  if (va == 0ul)
+    return 0ul;
+  ulong h = (va >> 8) ^ (va >> 24);
+  h *= 0x9E3779B97F4A7C15ul;
+  uint idx = uint(h ^ (h >> 32)) & 0xFFFFu;
+  for (uint step = 0; step < 256u; step++) {
+    ulong2 e = va_table[(idx + step) & 0xFFFFu];
+    if (e.x == va)
+      return e.y;
+    if (e.x == 0ul)
+      return 0ul;
+  }
+  return 0ul;
+}
+
+[[kernel]] void cs_rt_convert_instances(
+    device const uchar *src_buf [[buffer(0)]],
+    device const ulong2 *va_table [[buffer(1)]],
+    device uchar *dst_buf [[buffer(2)]],
+    device uint *sidecar [[buffer(3)]],
+    device uint *out_count [[buffer(4)]],
+    constant DXMTRTConvertInstancesParams &p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+  if (gid == 0u)
+    out_count[0] = p.max_instances;
+  if (gid >= p.max_instances)
+    return;
+
+  device const uint *src_u = nullptr;
+  if (p.is_array_of_ptrs) {
+    device const ulong *ptr_arr = reinterpret_cast<device const ulong *>(src_buf);
+    src_u = reinterpret_cast<device const uint *>(ptr_arr[gid]);
+  } else {
+    src_u = reinterpret_cast<device const uint *>(src_buf + ulong(gid) * 64ul);
+  }
+
+  device uint *dst_u = reinterpret_cast<device uint *>(dst_buf + ulong(gid) * 72ul);
+  if (!src_u) {
+    for (uint k = 0; k < 18u; k++)
+      dst_u[k] = 0u;
+    if (p.has_sidecar)
+      sidecar[gid] = 0u;
+    return;
+  }
+
+  // Transpose D3D12 3x4 row-major transform -> Metal packed 4x3 column-major
+  dst_u[0] = src_u[0]; dst_u[1]  = src_u[4]; dst_u[2]  = src_u[8];
+  dst_u[3] = src_u[1]; dst_u[4]  = src_u[5]; dst_u[5]  = src_u[9];
+  dst_u[6] = src_u[2]; dst_u[7]  = src_u[6]; dst_u[8]  = src_u[10];
+  dst_u[9] = src_u[3]; dst_u[10] = src_u[7]; dst_u[11] = src_u[11];
+
+  uint w12 = src_u[12];
+  uint w13 = src_u[13];
+  uint instance_id = w12 & 0xFFFFFFu;
+  uint mask = (w12 >> 24) & 0xFFu;
+  uint contrib = w13 & 0xFFFFFFu;
+  uint flags = (w13 >> 24) & 0xFFu;
+  ulong blas_va = ulong(src_u[14]) | (ulong(src_u[15]) << 32);
+  ulong as_id = dxmt_va_lookup(va_table, blas_va);
+  if (as_id == 0ul)
+    mask = 0u;
+
+  dst_u[12] = flags & 0xFu; // MTLAccelerationStructureInstanceOptions
+  dst_u[13] = mask;
+  dst_u[14] = 0u; // intersectionFunctionTableOffset
+  dst_u[15] = instance_id;
+  dst_u[16] = uint(as_id & 0xFFFFFFFFul);
+  dst_u[17] = uint(as_id >> 32);
+
+  if (p.has_sidecar)
+    sidecar[gid] = contrib;
+}
+
+struct DXMTRTWriteU64Params {
+  uint lo;
+  uint hi;
+};
+
+[[kernel]] void cs_rt_write_u64(
+    device uint *dst [[buffer(0)]],
+    constant DXMTRTWriteU64Params &p [[buffer(1)]]
+) {
+  dst[0] = p.lo;
+  dst[1] = p.hi;
+}
+
+struct DXMTRTWriteHeaderParams {
+  uint words[16]; // 64 bytes
+};
+
+[[kernel]] void cs_rt_write_header(
+    device uint *dst [[buffer(0)]],
+    constant DXMTRTWriteHeaderParams &p [[buffer(1)]]
+) {
+  for (uint i = 0; i < 16u; i++)
+    dst[i] = p.words[i];
+}
+
+/* Frame generation: motion vectors for MetalFX in pixels. DLSS-G marks pixels without a motion vector with
+ * DLSSG.MvecInvalidValue (-FLT_MAX, -inf once stored in a half texture); those get the camera motion that the
+ * depth and DLSSG.ClipToPrevClip (row vector * matrix) give, the rest are scaled to pixels like MetalFX would. */
+struct DXMTFGMotionParams {
+  float4 clip_to_prev_clip[4]; // matrix rows: prev = v.x * r0 + v.y * r1 + v.z * r2 + v.w * r3 (row vector * M)
+  float2 scale;
+  float invalid_value;
+  uint has_matrix;
+  uint width, height;
+  uint mv_x, mv_y;
+  uint depth_x, depth_y;
+  uint pad0, pad1;
+};
+
+static float2 dxmt_fg_motion(float2 mv, float depth, uint2 gid, constant DXMTFGMotionParams &p) {
+  /* -FLT_MAX turns into -inf in a half texture, or into -65504 where the store saturates */
+  bool invalid = !(isfinite(mv.x) && isfinite(mv.y)) || mv.x <= p.invalid_value * 0.5f ||
+                 mv.y <= p.invalid_value * 0.5f || (p.invalid_value < -65000.0f && (mv.x <= -65000.0f || mv.y <= -65000.0f));
+  if (!invalid)
+    return mv * p.scale;
+  if (p.has_matrix == 0u)
+    return float2(0.0f);
+  float2 ndc = float2((float(gid.x) + 0.5f) / float(p.width) * 2.0f - 1.0f,
+                      1.0f - (float(gid.y) + 0.5f) / float(p.height) * 2.0f);
+  float4 prev = ndc.x * p.clip_to_prev_clip[0] + ndc.y * p.clip_to_prev_clip[1] + depth * p.clip_to_prev_clip[2] +
+               p.clip_to_prev_clip[3];
+  if (!(abs(prev.w) > 1.0e-20f))
+    return float2(0.0f);
+  float2 prev_ndc = prev.xy / prev.w;
+  float2 px = float2((prev_ndc.x - ndc.x) * 0.5f * float(p.width), -(prev_ndc.y - ndc.y) * 0.5f * float(p.height));
+  return all(isfinite(px)) ? px : float2(0.0f);
+}
+
+/* where the motion vector of a pixel points into a place the previous frame showed something else in front of it (the
+   road under a car that drives with the camera: the vector of the road below the bumper points up into the car), the
+   interpolator would fetch that foreground and draw a second copy of it. Such disoccluded pixels take the motion of the
+   foreground instead. "Foreground" is a surface at the target that moves unlike the static scene (its motion differs
+   from what ClipToPrevClip gives) and is nearer than this pixel was in the previous frame. */
+static float2 dxmt_fg_static_motion(uint2 gid, float depth, constant DXMTFGMotionParams &p, thread float &prev_depth) {
+  float2 ndc = float2((float(gid.x) + 0.5f) / float(p.width) * 2.0f - 1.0f,
+                      1.0f - (float(gid.y) + 0.5f) / float(p.height) * 2.0f);
+  float4 prev = ndc.x * p.clip_to_prev_clip[0] + ndc.y * p.clip_to_prev_clip[1] + depth * p.clip_to_prev_clip[2] +
+               p.clip_to_prev_clip[3];
+  if (!(abs(prev.w) > 1.0e-20f)) { prev_depth = depth; return float2(0.0f); }
+  prev_depth = prev.z / prev.w;
+  float2 pn = prev.xy / prev.w;
+  return float2((pn.x - ndc.x) * 0.5f * float(p.width), -(pn.y - ndc.y) * 0.5f * float(p.height));
+}
+
+struct DXMTFGReadMV {
+  texture2d<float, access::read> t;
+  uint2 off;
+  float2 operator()(uint2 c) const { return t.read(c + off).xy; }
+};
+struct DXMTFGReadDepth {
+  depth2d<float, access::read> t;
+  uint2 off;
+  float operator()(uint2 c) const { return t.read(c + off); }
+};
+struct DXMTFGReadDepthColor {
+  texture2d<float, access::read> t;
+  uint2 off;
+  float operator()(uint2 c) const { return t.read(c + off).x; }
+};
+
+template <typename ReadDepth>
+static float2 dxmt_fg_fixed_motion(uint2 gid, constant DXMTFGMotionParams &p, DXMTFGReadMV read_mv, ReadDepth read_depth) {
+  float d = read_depth(gid);
+  float2 m = dxmt_fg_motion(read_mv(gid), d, gid, p);
+  if (p.has_matrix == 0u)
+    return m;
+  /* p.pad1 (live.txt fg_fix): 0 no disocclusion fix, 1 one tap at the end of the vector, 2 also two pixels to each
+     side of it (thin foreground: mirrors, wing stays), 3 also at three quarters of the vector, 4 like 1 but only for
+     foreground that stays put on screen (the player's car, which the camera follows): other traffic keeps its own
+     vectors, which the interpolator handles, and the road beside it is not dragged along with it */
+  uint mode = p.pad1 & 0xffu;
+  /* mode 4: how far the foreground may move on screen, as a fraction of this pixel's motion (live.txt fg_pin_ratio) */
+  float pin_ratio = float((p.pad1 >> 8) & 0xffu) / 100.0f;
+  if (mode == 0u)
+    return m;
+  float prev_depth;
+  dxmt_fg_static_motion(gid, d, p, prev_depth);
+  bool reversed = p.pad0 != 0u;
+  float best_d = prev_depth;
+  float2 best_m = m;
+  bool found = false;
+  uint nfr = mode == 3u ? 2u : 1u, noff = (mode == 2u || mode == 3u) ? 5u : 1u;
+  float m_len = metal::sqrt(m.x * m.x + m.y * m.y);
+  const float fr[2] = {1.0f, 0.75f};
+  const int2 off[5] = {int2(0, 0), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2)};
+  for (uint i = 0; i < nfr; i++) {
+    for (uint j = 0; j < noff; j++) {
+      int2 qi = int2(round(float2(gid) + m * fr[i])) + off[j];
+      uint2 q = uint2(clamp(qi, int2(0), int2(int(p.width) - 1, int(p.height) - 1)));
+      float dq = read_depth(q);
+      bool nearer = reversed ? dq > best_d * 1.05f : dq < best_d * 0.95f;
+      if (!nearer)
+        continue;
+      float2 mq = dxmt_fg_motion(read_mv(q), dq, q, p);
+      float unused;
+      float2 sq = dxmt_fg_static_motion(q, dq, p, unused);
+      float2 dm = mq - sq;
+      bool moving = metal::sqrt(dm.x * dm.x + dm.y * dm.y) > max(4.0f, 0.2f * metal::sqrt(sq.x * sq.x + sq.y * sq.y));
+      bool pinned = mode != 4u || metal::sqrt(mq.x * mq.x + mq.y * mq.y) < max(6.0f, pin_ratio * m_len);
+      if (moving && pinned && all(isfinite(mq))) {
+        best_d = dq;
+        best_m = mq;
+        found = true;
+      }
+    }
+  }
+  return found ? best_m : m;
+}
+
+[[kernel]] void cs_fg_fix_motion_depth(
+    texture2d<float, access::read> mv [[texture(0)]],
+    depth2d<float, access::read> depth [[texture(1)]],
+    texture2d<float, access::write> dst [[texture(2)]],
+    constant DXMTFGMotionParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= p.width || gid.y >= p.height)
+    return;
+  DXMTFGReadMV read_mv{mv, uint2(p.mv_x, p.mv_y)};
+  DXMTFGReadDepth read_depth{depth, uint2(p.depth_x, p.depth_y)};
+  dst.write(float4(dxmt_fg_fixed_motion(gid, p, read_mv, read_depth), 0.0f, 0.0f), gid);
+}
+
+[[kernel]] void cs_fg_fix_motion_color(
+    texture2d<float, access::read> mv [[texture(0)]],
+    texture2d<float, access::read> depth [[texture(1)]],
+    texture2d<float, access::write> dst [[texture(2)]],
+    constant DXMTFGMotionParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= p.width || gid.y >= p.height)
+    return;
+  DXMTFGReadMV read_mv{mv, uint2(p.mv_x, p.mv_y)};
+  DXMTFGReadDepthColor read_depth{depth, uint2(p.depth_x, p.depth_y)};
+  dst.write(float4(dxmt_fg_fixed_motion(gid, p, read_mv, read_depth), 0.0f, 0.0f), gid);
 }

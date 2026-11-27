@@ -36,6 +36,9 @@ struct dxmt_compute_command_data {
   device ulong * rootsig_qwords;
   uint rootsig_qwords_stride;
   packed_uint3 tgsize;
+  device const ulong * predication_buffer;
+  uint predication_op;
+  uint predication_pad;
 };
 
 struct d3d12_draw_arguments {
@@ -65,6 +68,38 @@ struct d3d12_index_buffer_view {
   uint format;
 };
 
+struct d3d12_dispatch_rays_desc {
+  ulong raygen_start, raygen_size;
+  ulong miss_start, miss_size, miss_stride;
+  ulong hitgroup_start, hitgroup_size, hitgroup_stride;
+  ulong callable_start, callable_size, callable_stride;
+  uint width, height, depth;
+};
+
+/* must match RTDispatchArgs (d3d12_state_object.hpp) */
+struct dxmt_rt_dispatch_args {
+  ulong raygen_record_addr;
+  ulong miss_start_addr, miss_size, miss_stride;
+  ulong hitgroup_start_addr, hitgroup_size, hitgroup_stride;
+  ulong callable_start_addr, callable_size, callable_stride;
+  uint width, height, depth, pad;
+};
+
+/* ExecuteIndirect(DISPATCH_RAYS): one thread per command writes the dispatch arguments and the threadgroup count
+ * that the command list then feeds to the ray generation kernel with an indirect dispatch */
+struct dxmt_rays_command_data {
+  ulong max_count;
+  device uint * max_count_buffer;
+  device char * argument_buffer;
+  device ulong * rootsig_qwords;
+  uint rootsig_qwords_stride;
+  uint predication_op;
+  device const ulong * predication_buffer;
+  device dxmt_rt_dispatch_args * out_args;
+  device uint * out_threadgroups;
+  uint group_x, group_y;
+};
+
 struct dxmt_vertex_buffer {
   device void * buffer;
   uint stride;
@@ -84,6 +119,9 @@ struct dxmt_render_command_data {
   device void * index_buffer;
   uint index_buffer_format;
   uint vertex_argbuf_stride;
+  device const ulong * predication_buffer;
+  uint predication_op;
+  uint predication_pad;
 };
 
 )";
@@ -99,6 +137,8 @@ public:
     D3D12_INDIRECT_ARGUMENT_TYPE side_effect = ~(D3D12_INDIRECT_ARGUMENT_TYPE){};
     UpdateRootArguments = false;
     UpdateVertexBuffers = false;
+    ByteStride = pDesc->ByteStride;
+    NumArgumentDescs = pDesc->NumArgumentDescs;
     uint32_t ib_index = ~-0u;
 
     source << kSharedHeader;
@@ -159,9 +199,14 @@ public:
         source << "ulong uav_" << i << ";\n";
         break;
       }
-      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
+      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS: {
+        side_effect = arg.Type;
+        source << "d3d12_dispatch_rays_desc rays;\n";
+        break;
+      }
       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-        ERR("D3D12CommandSignatuer: unsupported rays/mesh dispatch");
+        /* mesh shader tier is reported as not supported, so a valid app never asks for this */
+        ERR("D3D12CommandSignature: mesh dispatch with mesh shaders reported unsupported");
         return E_NOTIMPL;
       default:
         return E_INVALIDARG;
@@ -171,9 +216,33 @@ public:
 
     if (~side_effect == 0)
       return E_INVALIDARG;
-    bool is_compute = side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    bool is_rays = side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+    bool is_compute = side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || is_rays;
     CommandType = side_effect;
     UpdateIndexBuffer = ib_index != ~0u;
+
+    if (is_rays) {
+      source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint i, "
+                "constant dxmt_rays_command_data &command_data [[buffer(0)]]) {\n"
+                "if (i >= command_data.max_count) return;\n"
+                "uint count = command_data.max_count_buffer ? "
+                "min(command_data.max_count_buffer[0], (uint)command_data.max_count) : (uint)command_data.max_count;\n"
+                "if (command_data.predication_buffer) {\n"
+                "  ulong pv = command_data.predication_buffer[0];\n"
+                "  if ((command_data.predication_op == 0u && pv == 0ul) ||\n"
+                "      (command_data.predication_op != 0u && pv != 0ul)) {\n"
+                "    count = 0u;\n"
+                "  }\n"
+                "}\n"
+                "device uint * tg = command_data.out_threadgroups + i * 3;\n"
+                "if (i >= count) { tg[0] = 0; tg[1] = 0; tg[2] = 0; return; }\n"
+                "{\n";
+      source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
+                "command_data.argument_buffer + i * "
+             << pDesc->ByteStride << ")[0];\n";
+      source << "device ulong * rootsig_qwords = command_data.rootsig_qwords + "
+                "(i * command_data.rootsig_qwords_stride);\n";
+    } else {
 
     if (is_compute)
       source
@@ -187,6 +256,13 @@ public:
 
     source << "uint count = command_data.max_count_buffer ? "
               "command_data.max_count_buffer[0] : command_data.max_count;\n";
+    source << "if (command_data.predication_buffer) {\n"
+              "  ulong pv = command_data.predication_buffer[0];\n"
+              "  if ((command_data.predication_op == 0u && pv == 0ul) ||\n"
+              "      (command_data.predication_op != 0u && pv != 0ul)) {\n"
+              "    count = 0u;\n"
+              "  }\n"
+              "}\n";
     source << "for (uint i = 0; i < command_data.max_count; i++) {\n";
     source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
               "command_data.argument_buffer + i * "
@@ -217,6 +293,8 @@ public:
         source << "cmd.set_kernel_buffer(rootsig_qwords, " << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
         source << "cmd.set_kernel_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
       }
+    }
+
     }
 
     for (unsigned i = 0; i < pDesc->NumArgumentDescs; i++) {
@@ -251,6 +329,10 @@ public:
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: {
         source << "cmd.concurrent_dispatch_threadgroups(arg.dispatch, command_data.tgsize);\n";
+        break;
+      }
+      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS: {
+        /* written after the root argument updates (the arguments come first in a valid signature anyway) */
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
@@ -316,6 +398,27 @@ public:
       }
     }
 
+    if (is_rays) {
+      source << "device dxmt_rt_dispatch_args & out = command_data.out_args[i];\n"
+                "out.raygen_record_addr = arg.rays.raygen_start;\n"
+                "out.miss_start_addr = arg.rays.miss_start;\n"
+                "out.miss_size = arg.rays.miss_size;\n"
+                "out.miss_stride = arg.rays.miss_stride;\n"
+                "out.hitgroup_start_addr = arg.rays.hitgroup_start;\n"
+                "out.hitgroup_size = arg.rays.hitgroup_size;\n"
+                "out.hitgroup_stride = arg.rays.hitgroup_stride;\n"
+                "out.callable_start_addr = arg.rays.callable_start;\n"
+                "out.callable_size = arg.rays.callable_size;\n"
+                "out.callable_stride = arg.rays.callable_stride;\n"
+                "out.width = arg.rays.width;\n"
+                "out.height = arg.rays.height;\n"
+                "out.depth = arg.rays.depth;\n"
+                "out.pad = 0;\n"
+                "bool empty = arg.rays.width == 0 || arg.rays.height == 0 || arg.rays.depth == 0;\n"
+                "tg[0] = empty ? 0 : (arg.rays.width + command_data.group_x - 1) / command_data.group_x;\n"
+                "tg[1] = empty ? 0 : (arg.rays.height + command_data.group_y - 1) / command_data.group_y;\n"
+                "tg[2] = empty ? 0 : arg.rays.depth;\n";
+    }
     source << "}\n"
               "};\n";
 

@@ -41,6 +41,8 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  GpuWritable = 8,
+  Sparse = 9,
 };
 
 struct BufferViewKey {
@@ -110,6 +112,11 @@ public:
     return gpuAddress_;
   }
 
+  uint64_t
+  length() const noexcept {
+    return info_.length;
+  }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;
@@ -152,6 +159,9 @@ private:
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
       uint64_t heap_offset
   );
+  BufferAllocation(
+      WMT::Reference<WMT::Buffer> &&obj, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
+  );
   void free();
 
   BufferAllocation(const BufferAllocation &) = delete;
@@ -165,7 +175,7 @@ private:
   void *mappedMemory_;
   uint64_t gpuAddress_;
   uint32_t current_suballocation_ = 0;
-  uint32_t suballocation_size_;
+  uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
 
   void * placed_buffer = nullptr;
@@ -185,6 +195,7 @@ public:
 
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags);
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
+  Rc<BufferAllocation> allocateSparse(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
 
   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 
