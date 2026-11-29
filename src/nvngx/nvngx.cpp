@@ -840,13 +840,27 @@ NVSDK_NGX_D3D12_EvaluateFeature(
     desc.JitterOffsetY = 0;
   int reset = 0;
   parameters->Get(NVNGX_Parameter_Reset, &reset);
-  desc.InReset = reset;
-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_X, &desc.MotionVectorScaleX)))
+  desc.InReset = reset || !dlss->evaluated;
+  /* zero means "not set" for these three, as in NVIDIA's helper functions */
+  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_X, &desc.MotionVectorScaleX)) || desc.MotionVectorScaleX == 0.0f)
     desc.MotionVectorScaleX = 1.0;
-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_Y, &desc.MotionVectorScaleY)))
+  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_Y, &desc.MotionVectorScaleY)) || desc.MotionVectorScaleY == 0.0f)
     desc.MotionVectorScaleY = 1.0;
-  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure)))
+  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure)) || !(desc.PreExposure > 0.0f))
     desc.PreExposure = 1.0;
+
+  if (!dlss->evaluated) {
+    dlss->evaluated = true;
+    auto cd = input->GetDesc(), md = mv->GetDesc();
+    WARN("DLSS first eval: render=", width, "x", height, " color=", cd.Width, "x", cd.Height, " fmt=", cd.Format,
+         " mv=", md.Width, "x", md.Height, " mvScale=(", desc.MotionVectorScaleX, ",", desc.MotionVectorScaleY,
+         ") preExposure=", desc.PreExposure, " exposureTex=", exposure ? 1 : 0, " biasMask=",
+         GetResource(parameters, "DLSS.Input.Bias.Current.Color.Mask") ? 1 : 0, " subrectColor=(",
+         GetOr(parameters, "DLSS.Input.Color.Subrect.Base.X", 0u), ",",
+         GetOr(parameters, "DLSS.Input.Color.Subrect.Base.Y", 0u), ") subrectMV=(",
+         GetOr(parameters, "DLSS.Input.MV.Subrect.Base.X", 0u), ",",
+         GetOr(parameters, "DLSS.Input.MV.Subrect.Base.Y", 0u), ")");
+  }
 
   ext->TemporalUpscale(&desc);
   return NVNGX_RESULT_OK;

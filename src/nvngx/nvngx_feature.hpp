@@ -23,6 +23,7 @@ struct DLSSFeature : CommonFeature {
   int quality;
   int flag;
   int enable_output_subrects;
+  bool evaluated = false; /* a new feature starts without history, whatever the cached scaler still holds */
 };
 
 struct DLSSDFeature : CommonFeature {
