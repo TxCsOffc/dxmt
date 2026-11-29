@@ -413,6 +413,7 @@ enum SM50_RT_SHADER_KIND {
 #define SM50_RT_USES_PAYLOAD 0x80u          /* any hit: reads or writes its payload */
 #define SM50_RT_USES_ALL 0xffffu
 #define SM50_RT_CALLS_SHADERS 0x10000u   /* TraceRay / CallShader (or an unknown external): may re-enter the runtime */
+#define SM50_RT_ANY_HIT_NOOP 0x20000u    /* an any hit shader with no effect: as if the hit group had none */
 
 struct SM50_RT_EXPORT_INFO {
   char name[256];

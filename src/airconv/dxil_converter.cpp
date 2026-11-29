@@ -1662,6 +1662,37 @@ demangle_export_name(llvm::StringRef name) {
   return name.str();
 }
 
+/* Whether running an any hit shader changes nothing, so a hit group is the same without it (accepting the hit is
+   what happens then too). Allowed: no instruction with an effect, except storing back into an argument (the payload)
+   the value just loaded from the very same pointer -- memory then never changes. No calls at all: IgnoreHit,
+   AcceptHitAndEndSearch, resource writes and helper functions are calls. */
+static bool
+is_noop_any_hit(const llvm::Function &fn) {
+  for (auto &bb : fn)
+    for (auto &inst : bb) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        auto *load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+        if (!store->isSimple() || !load || !load->isSimple() || load->getPointerOperand() != store->getPointerOperand())
+          return false;
+        const llvm::Value *base = store->getPointerOperand();
+        while (true) {
+          if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(base))
+            base = gep->getPointerOperand();
+          else if (auto *cast = llvm::dyn_cast<llvm::BitCastOperator>(base))
+            base = cast->getOperand(0);
+          else
+            break;
+        }
+        /* only the shader's own memory: writing back into shared memory could undo another thread's write */
+        if (!llvm::isa<llvm::Argument>(base))
+          return false;
+      } else if (llvm::isa<llvm::CallBase>(inst) || inst.mayHaveSideEffects()) {
+        return false;
+      }
+    }
+  return true;
+}
+
 llvm::Error
 inspect_raytracing_library(
     const void *pDxilBlob, size_t DxilBlobSize, SM50_RT_EXPORT_INFO *pExportsOut, uint32_t *pExportCountInOut
@@ -1733,6 +1764,8 @@ inspect_raytracing_library(
       /* an any hit shader that touches its payload: the intersector path copies the payload only for those */
       if (ep.shader_kind == 9 && ep.function->arg_size() && !ep.function->arg_begin()->use_empty())
         uses |= SM50_RT_USES_PAYLOAD;
+      if (ep.shader_kind == 9 && !ep.function->isDeclaration() && is_noop_any_hit(*ep.function))
+        uses |= SM50_RT_ANY_HIT_NOOP;
       out.uses = uses;
     }
     count++;

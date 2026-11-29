@@ -16,12 +16,14 @@
 #include "airconv_public.h"
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
+#include "d3d12_live.hpp"
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -280,6 +282,9 @@ class MTLD3D12StateObjectImpl : public MTLD3D12Pageable<MTLD3D12StateObject> {
     std::string fn_name; /* the Metal function name */
     bool compiled_with_global_rs = false;
     WMT::Reference<WMT::Function> function;
+    /* hit group shaders: identifies the compiled code, and the first export with the same code (itself if alone) */
+    std::array<uint64_t, 3> code_key{};
+    uint32_t canonical = 0;
   };
   struct HitGroup {
     std::string name;
@@ -495,12 +500,43 @@ public:
     size_t global_size = rs_blob(global_rs, &global_blob);
 
     /* compile every export into a visible function (recompile collection exports if global RS is newly attached) */
+    /* Games have one hit group per material, and most of their any hit shaders either do nothing or compile to the
+       same code. Doing nothing ones are left out of their hit groups, and hit group shaders with identical code share
+       one function: a far smaller traversal kernel (every function is linked into it) and a faster pipeline creation.
+       live.txt rt_optimize 0, read when a state object is created: neither */
+    const bool optimize = LiveConfig::get().value("rt_optimize", 1.0f) != 0.0f;
+    auto left_out = [&](const Export &e) {
+      return optimize && e.kind == kAnyHit && (e.uses & SM50_RT_ANY_HIT_NOOP) != 0;
+    };
+    std::map<std::array<uint64_t, 3>, uint32_t> by_code;
+    uint32_t num_left_out = 0, num_shared = 0;
+    const uint64_t compile_start = GetTickCount64();
     auto mtl_device = device_->GetMTLDevice();
     for (uint32_t i = 0; i < exports_.size(); i++) {
       auto &e = exports_[i];
       e.vft_index = i;
-      if (e.function && (global_size == 0 || e.compiled_with_global_rs))
+      e.canonical = i;
+      if (left_out(e)) {
+        num_left_out++;
         continue;
+      }
+      const bool shareable = optimize && (e.kind == kAnyHit || e.kind == kClosestHit || e.kind == kIntersection);
+      auto share_with = [&](uint32_t first) {
+        e.canonical = first;
+        e.function = exports_[first].function;
+        e.fn_name = exports_[first].fn_name;
+        e.compiled_with_global_rs = exports_[first].compiled_with_global_rs;
+        num_shared++;
+      };
+      if (e.function && (global_size == 0 || e.compiled_with_global_rs)) {
+        /* from a collection */
+        if (shareable && e.code_key[0]) {
+          auto first = by_code.emplace(e.code_key, i);
+          if (!first.second)
+            share_with(first.first->second);
+        }
+        continue;
+      }
       auto it = local_rs_by_export.find(e.name);
       const void *local_blob;
       size_t local_size = rs_blob(it != local_rs_by_export.end() ? it->second : default_local_rs, &local_blob);
@@ -515,6 +551,31 @@ public:
       std::string fn_name = str::format("dxmt_rt_", tag_, "_", i);
       SM50ShaderBitcode bitcode;
       SM50Error err;
+      e.code_key = {};
+      if (shareable) {
+        /* identical code: compiled under one common name, the results are equal byte for byte */
+        SM50ShaderBitcode probe;
+        if (SM50CompileRaytracingExport(e.library, e.library_size, &args, "dxmt_rt_shared", &probe, &err)) {
+          ERR("CreateStateObject: failed to compile ", e.name, ": ", SM50GetErrorMessageString(err));
+          return E_FAIL;
+        }
+        SM50_COMPILED_BITCODE code;
+        SM50GetCompiledBitcode(probe, &code);
+        uint64_t a = 0xcbf29ce484222325ull, b = 0x9e3779b97f4a7c15ull;
+        for (size_t n = 0; n < code.Size; n++) {
+          const uint8_t byte = static_cast<const uint8_t *>(code.Data)[n];
+          a = (a ^ byte) * 0x100000001b3ull;
+          b = (b + byte + 1) * 0xff51afd7ed558ccdull;
+          b ^= b >> 29;
+        }
+        e.code_key = {(uint64_t(code.Size) << 8) | e.kind, a, b};
+        auto first = by_code.find(e.code_key);
+        if (first != by_code.end()) {
+          share_with(first->second);
+          continue;
+        }
+        by_code.emplace(e.code_key, i);
+      }
       if (SM50CompileRaytracingExport(e.library, e.library_size, &args, fn_name.c_str(), &bitcode, &err)) {
         ERR("CreateStateObject: failed to compile ", e.name, ": ", SM50GetErrorMessageString(err));
         return E_FAIL;
@@ -542,6 +603,10 @@ public:
       libraries_.push_back(std::move(lib));
     }
 
+    if (optimize)
+      WARN("CreateStateObject: ", exports_.size(), " ray tracing shaders compiled in ", GetTickCount64() - compile_start,
+           " ms: ", num_left_out, " any hit shaders without effect left out, ", num_shared, " share the code of another");
+
     /* identifiers */
     for (auto &e : exports_) {
       if (e.kind != kRayGeneration && e.kind != kMiss && e.kind != kCallable)
@@ -552,16 +617,18 @@ public:
       id.words[5] = e.kind;
       identifiers_[e.name] = id;
     }
+    uint32_t hit_group_ordinal = 0;
     for (auto &hg : hit_groups_) {
       Identifier id;
       id.words[0] = tag_;
+      id.words[7] = ++hit_group_ordinal; /* hit groups that share all their code keep distinct identifiers */
       auto index_of = [&](const std::string &name) -> uint32_t {
         if (name.empty())
           return 0;
         auto *e = FindExport(name);
         if (!e)
           WARN("CreateStateObject: hit group ", hg.name, " imports unknown shader ", name);
-        return e ? e->vft_index + 1 : 0;
+        return e && !left_out(*e) ? e->canonical + 1 : 0;
       };
       id.words[1] = index_of(hg.closest_hit);
       id.words[2] = index_of(hg.any_hit);
@@ -570,7 +637,7 @@ public:
       /* hit state the any hit (low 16 bits) and closest hit (high 16 bits) read: the runtime fills only that */
       auto uses_of = [&](const std::string &name) -> uint32_t {
         auto *e = name.empty() ? nullptr : FindExport(name);
-        return e ? (e->uses & 0xffffu) : 0u;
+        return e && !left_out(*e) ? (e->uses & 0xffffu) : 0u;
       };
       id.words[6] = uses_of(hg.any_hit) | (uses_of(hg.closest_hit) << 16);
       identifiers_[hg.name] = id;
@@ -602,6 +669,8 @@ public:
     bool direct_calls = direct_env != "0";
     bool anyhit_only = direct_env != "all";
     for (auto &e : exports_) {
+      if (left_out(e) || e.canonical != e.vft_index)
+        continue; /* nothing refers to it: its hit groups name no shader or the one it shares */
       if (direct_raygen && e.kind == kRayGeneration) {
         private_functions.push_back(e.function.handle);
         sw += str::format("[[visible]] void ", e.fn_name, "(thread uchar *, constant void *, constant ulong *, device const ulong *, constant void *);\n");
