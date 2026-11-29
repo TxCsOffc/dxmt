@@ -69,6 +69,8 @@ public:
       PresentStatistics *stats = nullptr
   ) = 0;
   virtual void WaitUntilGPUIdle() = 0;
+  /* returns once every operation submitted so far has been encoded (the queue encodes on a thread of its own) */
+  virtual void DrainSubmissions() = 0;
 };
 
 class MTLD3D12Resource : public ID3D12Resource {

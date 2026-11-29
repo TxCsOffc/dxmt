@@ -29,12 +29,16 @@
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include <atomic>
+#include <vector>
+#include <mutex>
+#include <functional>
+#include <deque>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 
 namespace dxmt {
 
-constexpr auto kCommandQueueSize = 32u;
+constexpr auto kCommandQueueSize = 256u; /* early commits: a frame takes a dozen command buffers or more */
 
 const GUID kD3D12CommandQueueDownlevelUUID = {
     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
@@ -93,6 +97,72 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   dxmt::thread inflight_cmdbuf_wait_thread_;
 
   dxmt::mutex mutex_commit_;
+
+  /* Turning command lists into Metal commands takes the better part of a frame in a draw-heavy game. Done inside
+     ExecuteCommandLists and Present it runs on the game's own thread while the GPU waits for the next frame, so the
+     queue's operations are handed, in order, to a thread of their own and the game goes on. Everything that has to
+     see the earlier ones done calls DrainSubmissions first; Present lets the game run one frame ahead and no more.
+     DXMT_ASYNC_SUBMIT=0 or live.txt async_submit 0 runs everything on the caller as before. */
+  dxmt::mutex submit_mutex_;
+  dxmt::condition_variable submit_posted_, submit_done_;
+  std::deque<std::function<void()>> submit_jobs_;
+  uint64_t submit_posted_count_ = 0, submit_done_count_ = 0;
+  uint32_t presents_pending_ = 0;
+  bool submit_stop_ = false;
+  std::atomic<uint32_t> submit_thread_id_{0};
+  dxmt::thread submit_thread_;
+
+  void
+  SubmissionThread() {
+    env::setThreadName("dxmt-d3d12-submit");
+    /* not TIME_CRITICAL like the completion thread: this one computes for much of a frame */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    submit_thread_id_.store(GetCurrentThreadId(), std::memory_order_release);
+    for (;;) {
+      std::function<void()> job;
+      {
+        std::unique_lock<dxmt::mutex> lock(submit_mutex_);
+        submit_posted_.wait(lock, [this] { return submit_stop_ || !submit_jobs_.empty(); });
+        if (submit_jobs_.empty())
+          return;
+        job = std::move(submit_jobs_.front());
+        submit_jobs_.pop_front();
+      }
+      {
+        auto pool = WMT::MakeAutoreleasePool();
+        job();
+        job = nullptr; /* releases what the job held, outside the lock */
+      }
+      {
+        std::lock_guard<dxmt::mutex> lock(submit_mutex_);
+        submit_done_count_++;
+      }
+      submit_done_.notify_all();
+    }
+  }
+
+  static bool
+  AsyncSubmitEnabled() {
+    static bool env_off = env::getEnvVar("DXMT_ASYNC_SUBMIT") == "0";
+    return !env_off && LiveConfig::get().value("async_submit", 1.0f) != 0.0f;
+  }
+
+  /* runs the operation after all earlier ones: on the submission thread, or here when that is switched off */
+  template <typename F>
+  void
+  Submit(F &&operation) {
+    if (!AsyncSubmitEnabled()) {
+      DrainSubmissions();
+      operation();
+      return;
+    }
+    {
+      std::lock_guard<dxmt::mutex> lock(submit_mutex_);
+      submit_jobs_.emplace_back(std::forward<F>(operation));
+      submit_posted_count_++;
+    }
+    submit_posted_.notify_one();
+  }
 
   void
   CommandBufferWaitingThread() {
@@ -196,6 +266,12 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void
+    CommitAndContinue() {
+      Commit();
+      Begin();
+    }
+
     /* Commit what has been encoded so far and continue in a new command buffer that starts only after the previous
        one has completed (signalled from the CPU by the waiting thread). */
     void
@@ -245,9 +321,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 public:
   MTLD3D12CommandQueueImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory>(pDevice),
-      inflight_cmdbuf_wait_thread_([this]() { this->CommandBufferWaitingThread(); }) {}
+      inflight_cmdbuf_wait_thread_([this]() { this->CommandBufferWaitingThread(); }),
+      submit_thread_([this]() { this->SubmissionThread(); }) {}
 
   ~MTLD3D12CommandQueueImpl() {
+    {
+      std::lock_guard<dxmt::mutex> submit_lock(submit_mutex_);
+      submit_stop_ = true; /* the thread finishes what is queued, then ends */
+    }
+    submit_posted_.notify_all();
+    submit_thread_.join();
     std::lock_guard<dxmt::mutex> lock(mutex_commit_);
     inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
     inflight_cmdbuf_seq_.notify_one();
@@ -435,6 +518,7 @@ public:
       return;
 
     WARN_ONCE("UpdateTileMappings: called is_buffer=", sparse->is_buffer);
+    DrainSubmissions();
     std::lock_guard<dxmt::mutex> lock(mutex_commit_);
     while (inflight_cmdbuf_count_.load(std::memory_order_acquire) >= kCommandQueueSize)
       inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
@@ -554,6 +638,7 @@ public:
       return;
 
     WARN_ONCE("CopyTileMappings: called");
+    DrainSubmissions();
     std::lock_guard<dxmt::mutex> lock(mutex_commit_);
     while (inflight_cmdbuf_count_.load(std::memory_order_acquire) >= kCommandQueueSize)
       inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
@@ -630,6 +715,17 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+    /* what was recorded is fixed here: the application may reset a command list as soon as this returns (its
+       allocator, which holds the recorded data, only after the GPU has finished) */
+    std::vector<EncoderData *> entries;
+    entries.reserve(Count);
+    for (unsigned i = 0; i < Count; i++)
+      entries.push_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->entry);
+    Submit([this, entries = std::move(entries)]() { EncodeCommandLists(entries); });
+  }
+
+  void
+  EncodeCommandLists(const std::vector<EncoderData *> &entries) {
     auto scope = StartCommitting();
     WMT::CommandBuffer cmdbuf = scope.inflight->cmdbuf; // re-read after SplitAfterCompletion()
     /* Encoder labels (the application's PIX events, DXMT pass names) cost a string and a call per pass: only while
@@ -681,9 +777,18 @@ public:
         encode_clear(c);
       pending_clears.clear();
     };
-    for (unsigned i = 0; i < Count; i++) {
-      auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
-      EncoderData *current = pCommandList->entry;
+    /* A command buffer reaches the GPU only when it is committed, and encoding a whole frame takes about as long as
+       the GPU needs for it: committed at the end, the GPU waits all that time. So what has been encoded is committed
+       every commit_ms milliseconds (live.txt, 0 = only at the end) and the GPU starts on it while the rest is
+       encoded. The encoders are ordered by fences, which hold across the command buffers of a queue. */
+    const double commit_ms = LiveConfig::get().value("commit_ms", 0.05f);
+    LARGE_INTEGER qpc_frequency, committed_at;
+    QueryPerformanceFrequency(&qpc_frequency);
+    QueryPerformanceCounter(&committed_at);
+    const int64_t commit_ticks = int64_t(commit_ms * 1e-3 * qpc_frequency.QuadPart);
+    uint32_t encoders_in_buffer = 0;
+    for (EncoderData *entry : entries) {
+      EncoderData *current = entry;
       dbgstats::exec_lists++;
       while (current) {
         dbgstats::encoders++;
@@ -997,7 +1102,7 @@ public:
           props.prev_color = data->prev_color.handle;
           props.depth = data->depth.texture();
           props.motion = data->fixed_motion ? data->fixed_motion.handle : data->motion.texture();
-          props.output = data->output.texture();
+          props.output = data->output_override ? data->output_override.handle : data->output.texture();
           props.ui = data->ui.texture();
           props.fence = data->fence;
           cmdbuf.encodeFrameInterpolation(data->interpolator, props);
@@ -1005,7 +1110,7 @@ public:
           if (pass_labels)
             end.setLabel(WMT::String::string("EndFrameInterpolation", WMTUTF8StringEncoding));
           end.waitForFence(data->fence);
-          if (data->prev_color && data->color_width && data->color_height) {
+          if (data->next_color && data->color_width && data->color_height) {
             struct wmtcmd_blit_copy_from_texture_to_texture cp{};
             cp.next.set(nullptr);
             cp.type = WMTBlitCommandCopyFromTextureToTexture;
@@ -1014,7 +1119,7 @@ public:
             cp.src_slice = 0;
             cp.src_origin = {0, 0, 0};
             cp.src_size = {data->color_width, data->color_height, 1};
-            cp.dst = data->prev_color;
+            cp.dst = data->next_color;
             cp.dst_level = 0;
             cp.dst_slice = 0;
             cp.dst_origin = {0, 0, 0};
@@ -1033,7 +1138,7 @@ public:
           begin.updateFence(data->fence);
           begin.endEncoding();
           auto props = data->props;
-          props.color = data->color.texture();
+          props.color = data->clean_color ? data->clean_color.handle : data->color.texture();
           props.output = data->output.texture();
           props.depth = data->depth.texture();
           props.motion = data->motion.texture();
@@ -1062,8 +1167,11 @@ public:
           begin.waitForFence(fence_);
           begin.updateFence(data->scaler->fence());
           begin.endEncoding();
+          WMT::Texture scale_input = data->input.texture();
+          if (data->clean_input)
+            scale_input = data->clean_input;
           cmdbuf.encodeTemporalScale(
-              data->scaler->scaler(), data->input.texture(), data->output.texture(), data->depth.texture(),
+              data->scaler->scaler(), scale_input, data->output.texture(), data->depth.texture(),
               data->motion.texture(), data->exposure.texture(), data->scaler->fence(), data->props
           );
           auto end = cmdbuf.blitCommandEncoder();
@@ -1076,6 +1184,18 @@ public:
         }
         }
         current = current->next;
+        /* not between a clear and the pass it becomes the load action of */
+        if (commit_ticks > 0 && current && current->type != EncoderType::Null && pending_clears.empty() &&
+            ++encoders_in_buffer >= 4) {
+          LARGE_INTEGER now;
+          QueryPerformanceCounter(&now);
+          if (now.QuadPart - committed_at.QuadPart >= commit_ticks) {
+            scope.CommitAndContinue();
+            cmdbuf = scope.inflight->cmdbuf;
+            committed_at = now;
+            encoders_in_buffer = 0;
+          }
+        }
       }
       flush_pending_clears();
     }
@@ -1083,19 +1203,25 @@ public:
 
   /* queue-level PIX events label the command buffers submitted inside them */
   void STDMETHODCALLTYPE SetMarker(UINT metadata, const void *data, UINT size) {
-    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
-    queue_marker_ = DecodePixEventName(metadata, data, size);
+    Submit([this, name = DecodePixEventName(metadata, data, size)]() {
+      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+      queue_marker_ = name;
+    });
   };
 
   void STDMETHODCALLTYPE BeginEvent(UINT metadata, const void *data, UINT size) {
-    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
-    queue_events_.push_back(DecodePixEventName(metadata, data, size));
+    Submit([this, name = DecodePixEventName(metadata, data, size)]() {
+      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+      queue_events_.push_back(name);
+    });
   };
 
   void STDMETHODCALLTYPE EndEvent() {
-    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
-    if (!queue_events_.empty())
-      queue_events_.pop_back();
+    Submit([this]() {
+      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+      if (!queue_events_.empty())
+        queue_events_.pop_back();
+    });
   };
 
   std::vector<std::string> queue_events_;
@@ -1105,24 +1231,26 @@ public:
   Signal(ID3D12Fence *pFence, UINT64 Value) {
     if (device_->DeviceRemovedReason() != S_OK)
       return DXGI_ERROR_DEVICE_REMOVED;
-    auto scope = StartCommitting();
-    auto &cmdbuf = scope.inflight->cmdbuf;
-    auto &fence = static_cast<MTLD3D12Fence *>(pFence)->fence;
-    if (cpu_resolve_seq_.load(std::memory_order_acquire) > completed_cmdbuf_seq_.load(std::memory_order_acquire)) {
-      /* timestamps resolved on the CPU for earlier work are written by the completion thread, which handles
-       * command buffers in order: signal from there, after them */
-      scope.inflight->cpu_fence_signals.push_back({fence, Value});
-      return S_OK;
-    }
-    fence->signal(cmdbuf, Value);
+    Submit([this, fence = static_cast<MTLD3D12Fence *>(pFence)->fence, Value]() {
+      auto scope = StartCommitting();
+      auto &cmdbuf = scope.inflight->cmdbuf;
+      if (cpu_resolve_seq_.load(std::memory_order_acquire) > completed_cmdbuf_seq_.load(std::memory_order_acquire)) {
+        /* timestamps resolved on the CPU for earlier work are written by the completion thread, which handles
+         * command buffers in order: signal from there, after them */
+        scope.inflight->cpu_fence_signals.push_back({fence, Value});
+        return;
+      }
+      fence->signal(cmdbuf, Value);
+    });
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   Wait(ID3D12Fence *pFence, UINT64 Value) {
-    auto scope = StartCommitting();
-    auto &cmdbuf = scope.inflight->cmdbuf;
-    static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
+    Submit([this, fence = static_cast<MTLD3D12Fence *>(pFence)->fence, Value]() {
+      auto scope = StartCommitting();
+      fence->wait(scope.inflight->cmdbuf, Value);
+    });
     return S_OK;
   };
 
@@ -1165,7 +1293,17 @@ public:
   }
 
   void
+  DrainSubmissions() override {
+    if (GetCurrentThreadId() == submit_thread_id_.load(std::memory_order_acquire))
+      return; /* the operations before this one are done by definition */
+    std::unique_lock<dxmt::mutex> lock(submit_mutex_);
+    uint64_t target = submit_posted_count_;
+    submit_done_.wait(lock, [this, target] { return submit_done_count_ >= target; });
+  }
+
+  void
   WaitUntilGPUIdle() override {
+    DrainSubmissions();
     uint64_t target = 0;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_commit_);
@@ -1184,6 +1322,29 @@ public:
 
   HRESULT
   Present(
+      Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
+      PresentStatistics *stats
+  ) {
+    {
+      /* one frame ahead at most: wait for the previous Present to have been encoded */
+      std::unique_lock<dxmt::mutex> lock(submit_mutex_);
+      submit_done_.wait(lock, [this] { return presents_pending_ == 0; });
+      presents_pending_ = 1;
+    }
+    Submit([this, presenter = Rc<Presenter>(presenter), backbuffer = Com<ID3D12Resource>(backbuffer), hLantecyWaitable,
+            after, stats]() {
+      EncodePresent(presenter.ptr(), backbuffer.ptr(), hLantecyWaitable, after, stats);
+      {
+        std::lock_guard<dxmt::mutex> lock(submit_mutex_);
+        presents_pending_ = 0;
+      }
+      submit_done_.notify_all();
+    });
+    return S_OK;
+  }
+
+  void
+  EncodePresent(
       Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
       PresentStatistics *stats
   ) {
@@ -1230,8 +1391,6 @@ public:
         frames = 0;
       }
     }
-
-    return S_OK;
   }
 };
 

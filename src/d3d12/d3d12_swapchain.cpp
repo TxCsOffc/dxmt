@@ -126,7 +126,7 @@ public:
 class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D12Device> {
 
   Com<IDXGIFactory1> factory_;
-  MTLD3D12CommandQueue *queue_;
+  Com<MTLD3D12CommandQueue> queue_; /* kept alive: the destructor waits for its queued Present */
   HWND hWnd;
   HMONITOR monitor_;
   Com<IDXGIOutput1> target_;
@@ -152,6 +152,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   UINT last_logged_sync_ = UINT_MAX;
   UINT last_logged_flags_ = UINT_MAX;
   bool last_logged_sync_enabled_ = true;
+  bool presenter_display_sync_ = true;
   DXGI_RGBA background_color_ = {0.f, 0.f, 0.f, 1.f};
   DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
   UINT source_width_ = 0;
@@ -241,6 +242,7 @@ public:
   }
 
   ~MTLD3D12SwapChain() {
+    queue_->DrainSubmissions(); /* a queued Present uses the view, the semaphore and the statistics */
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     CloseHandle(present_semaphore_);
@@ -396,6 +398,7 @@ public:
       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
 
+    queue_->DrainSubmissions();
     presenter->changeGammaRamp(nullptr);
 
     return S_OK;
@@ -600,6 +603,7 @@ public:
         desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
         LayerSupportEDR()
     );
+    queue_->DrainSubmissions(); /* the presenter is used by the Present being encoded */
     if (presenter->changeLayerProperties(
             ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
             desc_.Height * scale_factor, desc_.SampleDesc.Count
@@ -764,6 +768,10 @@ public:
      * (Metal has no tearing; unpaced back-to-back presents cause 1:3 cadence / double images). */
     bool tearing = allow_tearing_opt_ && (SyncInterval == 0) && !fg_active;
     bool display_sync = !tearing;
+    if (display_sync != presenter_display_sync_) {
+      queue_->DrainSubmissions(); /* the presenter is used by the Present being encoded */
+      presenter_display_sync_ = display_sync;
+    }
     presenter->changeDisplaySync(display_sync);
     if (SyncInterval != last_logged_sync_ || PresentFlags != last_logged_flags_ ||
         display_sync != last_logged_sync_enabled_) {
@@ -938,6 +946,7 @@ public:
   HRESULT STDMETHODCALLTYPE
   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
+    queue_->DrainSubmissions();
     if (presenter->changeLayerColorSpace(target_color_space)) {
       queue_->WaitUntilGPUIdle();
     }
@@ -948,12 +957,14 @@ public:
   HRESULT STDMETHODCALLTYPE
   SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) override {
     if (Type == DXGI_HDR_METADATA_TYPE_NONE) {
+      queue_->DrainSubmissions();
       presenter->changeHDRMetadata(nullptr);
       return S_OK;
     }
     if (Type == DXGI_HDR_METADATA_TYPE_HDR10) {
       if (!pMetaData || Size != sizeof(WMTHDRMetadata))
         return E_INVALIDARG;
+      queue_->DrainSubmissions();
       presenter->changeHDRMetadata(reinterpret_cast<const WMTHDRMetadata *>(pMetaData));
       return S_OK;
     }

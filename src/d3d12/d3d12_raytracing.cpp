@@ -255,7 +255,9 @@ MTLD3D12AccelerationStructureRegistry::GetOrAllocateAS(
   rec->backing_va_start = backing_va_start;
   rec->backing_va_end = backing_va_end;
 
-  uint64_t retire_at = (device_ ? device_->GetSubmittedCmdBufSeq() : 0) + 1;
+  /* this runs while a command list is recorded; lists recorded before it, which may use the old allocation, can
+     reach the GPU a frame or two later, and a frame takes many command buffers: leave it resident well past that */
+  uint64_t retire_at = (device_ ? device_->GetSubmittedCmdBufSeq() : 0) + 512;
   if (!rec->mtl_as || rec->size < alloc_size) {
     if (rec->mtl_as)
       retired_allocations_.push_back({retire_at, rec->mtl_as});
