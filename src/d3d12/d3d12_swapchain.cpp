@@ -278,7 +278,7 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   Present(UINT sync_interval, UINT flags) final {
-    return Present1(sync_interval, flags, nullptr);
+    return PresentFrame(sync_interval, flags, nullptr);
   };
 
   HRESULT
@@ -734,6 +734,13 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+    return PresentFrame(SyncInterval, PresentFlags, pPresentParameters);
+  }
+
+  /* what Present and Present1 do. Neither calls the other: an overlay that hooks both (Steam) would then run twice
+     on one frame and darken its translucent background twice over */
+  HRESULT
+  PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
     HRESULT hr = S_OK;
     if (desc_.Width == 0 || desc_.Height == 0)
       hr = DXGI_STATUS_OCCLUDED;
