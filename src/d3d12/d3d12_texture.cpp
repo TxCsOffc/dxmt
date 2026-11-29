@@ -148,6 +148,11 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   bool needs_pfv = depth_only ? false
                               : (IsTypelessDXGIFormat(Desc.Format) || (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
                                  (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+  /* compression does not keep every bit pattern of the packed float formats (copies of such data came back changed);
+     textures the GPU renders into only ever hold canonical values, so those stay compressed */
+  if (InfoOut.pixel_format == WMTPixelFormatRGB9E5Float ||
+      (InfoOut.pixel_format == WMTPixelFormatRG11B10Float && !(Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
+    needs_pfv = true;
   if (compress_env && !needs_pfv)
     Usage = WMTTextureUsage(Usage & ~WMTTextureUsagePixelFormatView);
   InfoOut.usage = Usage;
