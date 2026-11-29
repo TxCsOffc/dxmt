@@ -5215,6 +5215,7 @@ public:
     bool auto_exposure;
     uint32_t in_w, in_h, out_w, out_h;
     Rc<TemporalScaler> scaler;
+    WMT::Reference<WMT::Texture> clean_color; /* see SanitizeUpscalerColor */
   };
   /* one scaler per configuration for the whole process: a MetalFX scaler holds its own history
    * (hundreds of MB), and the game evaluates DLSS from many different command lists */
@@ -5250,8 +5251,14 @@ public:
     uint32_t color_width, color_height;
     WMT::Reference<WMT::Object> interpolator;
     WMT::Reference<WMT::Fence> fence;
-    WMT::Reference<WMT::Texture> prev_color;
+    /* this frame's and the previous frame's colour (and depth), swapping roles with flip */
+    WMT::Reference<WMT::Texture> color_hist[2];
     WMT::Reference<WMT::Texture> fixed_motion;
+    /* second interpolator (see cs_fg_own_*), allocated when it is first used */
+    WMT::Reference<WMT::Texture> depth_hist[2], raw_motion, fx_output, own_output, confidence;
+    WMT::Reference<WMT::Buffer> splat_keys, splat_ids;
+    uint32_t flip = 0;
+    bool depth_valid = false;
   };
   static std::vector<CachedFrameInterpolator> &
   InterpolatorCache() {
@@ -5263,11 +5270,65 @@ public:
     WMTFXTemporalDenoisedScalerInfo info;
     WMT::Reference<WMT::Object> scaler;
     WMT::Reference<WMT::Fence> fence;
+    WMT::Reference<WMT::Texture> clean_color;
   };
   static std::vector<CachedDenoisedScaler> &
   DenoisedScalerCache() {
     static std::vector<CachedDenoisedScaler> cache;
     return cache;
+  }
+
+  /* Float colour can hold infinities and NaN, which MetalFX's temporal scalers spread over the whole frame and their
+     history (see cs_upscale_sanitize). Returns the texture to copy into, allocated on first use, or none when the
+     format cannot hold such values or live.txt dlss_sanitize is 0. */
+  WMT::Reference<WMT::Texture>
+  UpscalerCleanColor(const Rc<Texture> &color, WMT::Reference<WMT::Texture> &cached) {
+    auto format = color->pixelFormat();
+    if ((format != WMTPixelFormatRGBA16Float && format != WMTPixelFormatRG11B10Float &&
+         format != WMTPixelFormatRGBA32Float) ||
+        !device_->pso_upscale_sanitize || LiveConfig::get().value("dlss_sanitize", 1.0f) == 0.0f)
+      return {};
+    if (!cached) {
+      WMTTextureInfo tinfo{};
+      tinfo.pixel_format = format;
+      tinfo.width = color->width();
+      tinfo.height = color->height();
+      tinfo.depth = 1;
+      tinfo.array_length = 1;
+      tinfo.type = WMTTextureType2D;
+      tinfo.mipmap_level_count = 1;
+      tinfo.sample_count = 1;
+      tinfo.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite);
+      tinfo.options = WMTResourceStorageModePrivate;
+      cached = device_->GetMTLDevice().newTexture(tinfo);
+    }
+    return cached;
+  }
+
+  void
+  SanitizeUpscalerColor(const Rc<Texture> &color, WMT::Texture clean, uint32_t width, uint32_t height) {
+    FlushPendingQueries(true);
+    allocator_->InvalidateCurrentPass();
+    StartInternalComputePass();
+    static_cast<ComputeEncoderData *>(allocator_->encoder_current)->has_work = true;
+    auto &setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    setpso.type = WMTComputeCommandSetPSO;
+    setpso.pso = device_->pso_upscale_sanitize;
+    setpso.threadgroup_size = {8, 8, 1};
+    auto set_tex = [&](obj_handle_t t, uint8_t index) {
+      auto &c = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
+      c.type = WMTComputeCommandSetTexture;
+      c.texture = t;
+      c.index = index;
+    };
+    set_tex(color->view(color->fullView).texture, 0);
+    set_tex(clean.handle, 1);
+    auto &d = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    d.type = WMTComputeCommandDispatchThreads;
+    d.size = {std::min(width, uint32_t(color->width())), std::min(height, uint32_t(color->height())), 1};
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments,
+                     DirtyState::ComputeRootSignature);
+    allocator_->InvalidateCurrentPass();
   }
 
   void
@@ -5289,15 +5350,27 @@ public:
     auto depth_fmt = ORIGINAL_FORMAT(depth->pixelFormat());
     bool depth_is_depth = depth_fmt == WMTPixelFormatDepth32Float || depth_fmt == WMTPixelFormatDepth16Unorm ||
                           depth_fmt == WMTPixelFormatDepth32Float_Stencil8;
+    /* the second interpolator replaces MetalFX's pixels where both frames confirm it (live.txt fg_mode 0 turns it
+       off). It works on whole frames, needs the camera reprojection, and takes the HUD off MetalFX's hands to put the
+       real frame's HUD back afterwards, which only works when the game gives it composited (or gives none) */
+    bool own = device_->pso_fg_own_clear && device_->pso_fg_own_splat_key && device_->pso_fg_own_splat_index &&
+               device_->pso_fg_own_interp && device_->pso_fg_own_fuse && LiveConfig::get().value("fg_mode", 1.0f) != 0.0f &&
+               pDesc->HasClipToPrevClip && color->width() == output->width() && color->height() == output->height() &&
+               (!pDesc->ContentWidth || pDesc->ContentWidth == color->width()) &&
+               (!pDesc->ContentHeight || pDesc->ContentHeight == color->height()) && !pDesc->OutputOffsetX &&
+               !pDesc->OutputOffsetY &&
+               (!ui || (pDesc->UIComposited && ui->width() == color->width() && ui->height() == color->height())) &&
+               (output->usage() & WMTTextureUsageShaderWrite);
     /* motion vectors that DLSS-G marks invalid are replaced by camera motion in a compute pass (in pixels) */
-    bool fix_motion = pDesc->HasMotionVectorInvalidValue &&
+    bool fix_motion = (pDesc->HasMotionVectorInvalidValue || own) &&
                       (depth_is_depth ? device_->pso_fg_fix_motion_depth : device_->pso_fg_fix_motion_color);
+    own = own && fix_motion;
     WMTFXFrameInterpolatorInfo info{};
     info.color_format = color->pixelFormat();
     info.output_format = output->pixelFormat();
     info.depth_format = depth->pixelFormat();
     info.motion_format = fix_motion ? WMTPixelFormatRG32Float : mv_format;
-    info.ui_format = ui ? ui->pixelFormat() : WMTPixelFormatInvalid;
+    info.ui_format = ui && !own ? ui->pixelFormat() : WMTPixelFormatInvalid;
     info.input_width = depth->width();
     info.input_height = depth->height();
     info.output_width = output->width();
@@ -5305,66 +5378,82 @@ public:
 
     WMT::Reference<WMT::Object> interpolator;
     WMT::Reference<WMT::Fence> fence;
-    WMT::Reference<WMT::Texture> prev_color;
-    WMT::Reference<WMT::Texture> fixed_motion;
+    CachedFrameInterpolator frame{}; /* this call's view of the cache entry: [flip] is current, [1 - flip] previous */
+    bool previous_depth = false;
     bool fresh = false;
-    auto new_motion_texture = [&]() {
-      WMTTextureInfo minfo{};
-      minfo.pixel_format = WMTPixelFormatRG32Float;
-      minfo.width = info.input_width;
-      minfo.height = info.input_height;
-      minfo.depth = 1;
-      minfo.array_length = 1;
-      minfo.type = WMTTextureType2D;
-      minfo.mipmap_level_count = 1;
-      minfo.sample_count = 1;
-      minfo.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite);
-      minfo.options = WMTResourceStorageModePrivate;
-      return device_->GetMTLDevice().newTexture(minfo);
+    auto new_texture = [&](WMTPixelFormat format, uint32_t width, uint32_t height, uint32_t usage) {
+      WMTTextureInfo tinfo{};
+      tinfo.pixel_format = format;
+      tinfo.width = width;
+      tinfo.height = height;
+      tinfo.depth = 1;
+      tinfo.array_length = 1;
+      tinfo.type = WMTTextureType2D;
+      tinfo.mipmap_level_count = 1;
+      tinfo.sample_count = 1;
+      tinfo.usage = WMTTextureUsage(usage);
+      tinfo.options = WMTResourceStorageModePrivate;
+      return device_->GetMTLDevice().newTexture(tinfo);
     };
     {
       std::lock_guard<dxmt::mutex> cache_lock(ScalerCacheMutex());
+      CachedFrameInterpolator *entry = nullptr;
       for (auto &e : InterpolatorCache())
         if (!memcmp(&e.info, &info, sizeof(info)) && e.color_width == color->width() &&
             e.color_height == color->height()) {
-          interpolator = e.interpolator;
-          fence = e.fence;
-          prev_color = e.prev_color;
-          if (fix_motion && !e.fixed_motion)
-            e.fixed_motion = new_motion_texture();
-          fixed_motion = e.fixed_motion;
+          entry = &e;
           break;
         }
-      if (!interpolator) {
+      if (!entry) {
         auto mtl = device_->GetMTLDevice();
-        interpolator = mtl.newFrameInterpolator(info);
-        if (!interpolator) {
+        auto created = mtl.newFrameInterpolator(info);
+        if (!created) {
           ERR("FrameInterpolate (D3D12): MetalFX could not create a frame interpolator");
           return;
         }
-        fence = mtl.newFence();
-        WMTTextureInfo tinfo{};
-        tinfo.pixel_format = color->pixelFormat();
-        tinfo.width = color->width();
-        tinfo.height = color->height();
-        tinfo.depth = 1;
-        tinfo.array_length = 1;
-        tinfo.type = WMTTextureType2D;
-        tinfo.mipmap_level_count = 1;
-        tinfo.sample_count = 1;
-        tinfo.usage = WMTTextureUsageShaderRead;
-        tinfo.options = WMTResourceStorageModePrivate;
-        prev_color = mtl.newTexture(tinfo);
-        if (fix_motion)
-          fixed_motion = new_motion_texture();
-        InterpolatorCache().push_back(
-            {info, color->width(), color->height(), interpolator, fence, prev_color, fixed_motion}
-        );
+        CachedFrameInterpolator e{};
+        e.info = info;
+        e.color_width = color->width();
+        e.color_height = color->height();
+        e.interpolator = created;
+        e.fence = mtl.newFence();
+        for (auto &t : e.color_hist)
+          t = new_texture(color->pixelFormat(), color->width(), color->height(), WMTTextureUsageShaderRead);
+        InterpolatorCache().push_back(std::move(e));
+        entry = &InterpolatorCache().back();
         fresh = true;
         WARN("FrameInterpolate (D3D12): MetalFX frame interpolation ", info.input_width, "x", info.input_height,
-             " -> ", info.output_width, "x", info.output_height, ui ? " with UI" : "");
+             " -> ", info.output_width, "x", info.output_height, ui ? " with UI" : "",
+             own ? ", with the second interpolator" : "");
       }
+      uint32_t rw = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+      if (fix_motion && !entry->fixed_motion) {
+        entry->fixed_motion = new_texture(WMTPixelFormatRG32Float, info.input_width, info.input_height, rw);
+        entry->raw_motion = new_texture(WMTPixelFormatRG32Float, info.input_width, info.input_height, rw);
+        for (auto &t : entry->depth_hist)
+          t = new_texture(WMTPixelFormatR32Float, info.input_width, info.input_height, rw);
+      }
+      if (own && !entry->confidence) {
+        auto mtl = device_->GetMTLDevice();
+        entry->fx_output =
+            new_texture(output->pixelFormat(), info.output_width, info.output_height, rw | WMTTextureUsageRenderTarget);
+        entry->own_output = new_texture(output->pixelFormat(), info.output_width, info.output_height, rw);
+        entry->confidence = new_texture(WMTPixelFormatR8Unorm, info.output_width, info.output_height, rw);
+        for (auto *buffer : {&entry->splat_keys, &entry->splat_ids}) {
+          WMTBufferInfo binfo{};
+          binfo.length = uint64_t(info.input_width) * info.input_height * 4;
+          binfo.options = WMTResourceStorageModePrivate;
+          *buffer = mtl.newBuffer(binfo);
+        }
+      }
+      interpolator = entry->interpolator;
+      fence = entry->fence;
+      frame = *entry;
+      previous_depth = entry->depth_valid;
+      entry->depth_valid = fix_motion;
+      entry->flip ^= 1;
     }
+    WMT::Reference<WMT::Texture> fixed_motion = frame.fixed_motion;
 
     TextureViewDescriptor mv_desc;
     mv_desc.format = mv_format;
@@ -5395,6 +5484,8 @@ public:
       set_tex(mv_view.texture(), 0);
       set_tex(depth->view(depth->fullView).texture, 1);
       set_tex(fixed_motion, 2);
+      set_tex(frame.raw_motion, 3);
+      set_tex(frame.depth_hist[frame.flip], 4);
       struct {
         float clip_to_prev_clip[16];
         float scale[2];
@@ -5555,7 +5646,8 @@ public:
     data->type = EncoderType::FrameInterpolate;
     data->interpolator = interpolator;
     data->fence = fence;
-    data->prev_color = prev_color;
+    data->prev_color = frame.color_hist[1 - frame.flip];
+    data->next_color = frame.color_hist[frame.flip];
     data->color_width = color->width();
     data->color_height = color->height();
     data->color = color->view(color->fullView);
@@ -5565,7 +5657,9 @@ public:
     else
       data->motion = mv_view;
     data->output = output->view(output->fullView);
-    if (ui)
+    if (own)
+      data->output_override = frame.fx_output; /* cs_fg_own_fuse writes the application's texture */
+    if (ui && !own)
       data->ui = ui->view(ui->fullView);
     data->props = {};
     data->props.motion_vector_scale_x = fix_motion ? 1.0f : pDesc->MotionVectorScaleX;
@@ -5595,7 +5689,92 @@ public:
       memcpy(data->props.world_to_view, pDesc->WorldToView, sizeof(data->props.world_to_view));
       memcpy(data->props.view_to_clip, pDesc->ViewToClip, sizeof(data->props.view_to_clip));
     }
+    bool reset = data->props.reset;
     allocator_->InvalidateCurrentPass();
+    if (own)
+      EncodeOwnInterpolation(pDesc, frame, color, ui, output, previous_depth && !reset);
+  }
+
+  /* The second interpolator, after MetalFX: moves every current pixel half way along its vector, rebuilds the
+     in-between frame from both frames and depth buffers, and keeps MetalFX's pixels where that is not confirmed. */
+  void
+  EncodeOwnInterpolation(
+      const MTL_FRAME_INTERPOLATE_D3D12_DESC *pDesc, const CachedFrameInterpolator &frame, const Rc<Texture> &color,
+      const Rc<Texture> &ui, const Rc<Texture> &output, bool history
+  ) {
+    struct {
+      float c2p[16];
+      uint32_t mv_width, mv_height, color_width, color_height;
+      uint32_t reversed;
+      float diff_lo, diff_hi, occ_tol;
+      float conf_lo, conf_hi, conf_one;
+      uint32_t pad;
+    } params{};
+    memcpy(params.c2p, pDesc->ClipToPrevClip, sizeof(params.c2p));
+    params.mv_width = frame.info.input_width;
+    params.mv_height = frame.info.input_height;
+    params.color_width = frame.color_width;
+    params.color_height = frame.color_height;
+    params.reversed = pDesc->DepthReversed ? 1u : 0u;
+    /* tuned against real in-between frames on recorded Forza Horizon 6 inputs */
+    params.diff_lo = 0.15f;
+    params.diff_hi = 0.25f;
+    params.occ_tol = 0.30f;
+    params.conf_lo = LiveConfig::get().value("fg_conf_lo", 0.01f);
+    params.conf_hi = LiveConfig::get().value("fg_conf_hi", 0.1f);
+    params.conf_one = LiveConfig::get().value("fg_conf_one", 0.4f);
+
+    StartInternalComputePass();
+    static_cast<ComputeEncoderData *>(allocator_->encoder_current)->has_work = true;
+    auto set_tex = [&](obj_handle_t t, uint8_t index) {
+      auto &c = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
+      c.type = WMTComputeCommandSetTexture;
+      c.texture = t;
+      c.index = index;
+    };
+    auto dispatch = [&](WMT::ComputePipelineState pso, uint32_t width, uint32_t height) {
+      auto &setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+      setpso.type = WMTComputeCommandSetPSO;
+      setpso.pso = pso;
+      setpso.threadgroup_size = {8, 8, 1};
+      auto &d = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+      d.type = WMTComputeCommandDispatchThreads;
+      d.size = {width, height, 1};
+      EncodeComputeMemoryBarrier();
+    };
+    auto current = frame.flip, previous = 1 - frame.flip;
+    if (history) {
+      EncodeComputeBuffer(frame.splat_keys, 0, 0);
+      EncodeComputeBuffer(frame.splat_ids, 0, 1);
+      EncodeComputeBytes(params, 2);
+      dispatch(device_->pso_fg_own_clear, params.mv_width, params.mv_height);
+      set_tex(frame.raw_motion, 0);
+      set_tex(frame.depth_hist[current], 1);
+      dispatch(device_->pso_fg_own_splat_key, params.mv_width, params.mv_height);
+      dispatch(device_->pso_fg_own_splat_index, params.mv_width, params.mv_height);
+      set_tex(color->view(color->fullView).texture, 0);
+      set_tex(frame.color_hist[previous], 1);
+      set_tex(frame.raw_motion, 2);
+      set_tex(frame.depth_hist[current], 3);
+      set_tex(frame.depth_hist[previous], 4);
+      set_tex(frame.own_output, 5);
+      set_tex(frame.confidence, 6);
+      dispatch(device_->pso_fg_own_interp, params.color_width, params.color_height);
+    }
+    struct {
+      uint32_t paste_hud, use_own;
+    } fuse{ui ? 1u : 0u, history ? 1u : 0u};
+    set_tex(frame.fx_output, 0);
+    set_tex(frame.own_output, 1);
+    set_tex(frame.confidence, 2);
+    set_tex(ui ? ui->view(ui->fullView).texture : color->view(color->fullView).texture, 3);
+    set_tex(color->view(color->fullView).texture, 4);
+    set_tex(output->view(output->fullView).texture, 5);
+    EncodeComputeBytes(fuse, 0);
+    dispatch(device_->pso_fg_own_fuse, params.color_width, params.color_height);
+    allocator_->InvalidateCurrentPass();
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments,
+                     DirtyState::ComputeRootSignature);
   }
 
   void
@@ -5640,6 +5819,7 @@ public:
 
     WMT::Reference<WMT::Object> scaler;
     WMT::Reference<WMT::Fence> fence;
+    WMT::Reference<WMT::Texture> clean;
     bool fresh = false;
     {
       std::lock_guard<dxmt::mutex> cache_lock(ScalerCacheMutex());
@@ -5647,6 +5827,7 @@ public:
         if (!memcmp(&e.info, &info, sizeof(info))) {
           scaler = e.scaler;
           fence = e.fence;
+          clean = UpscalerCleanColor(color, e.clean_color);
           break;
         }
       }
@@ -5658,15 +5839,20 @@ public:
           return;
         }
         fence = mtl.newFence();
-        DenoisedScalerCache().push_back({info, scaler, fence});
+        DenoisedScalerCache().push_back({info, scaler, fence, {}});
+        clean = UpscalerCleanColor(color, DenoisedScalerCache().back().clean_color);
         fresh = true;
         WARN("TemporalDenoisedUpscale (D3D12): MetalFX denoised scaler ", info.input_width, "x", info.input_height,
              " -> ", info.output_width, "x", info.output_height);
       }
     }
 
+    if (clean)
+      SanitizeUpscalerColor(color, clean, pDesc->InputContentWidth ? pDesc->InputContentWidth : color->width(),
+                            pDesc->InputContentHeight ? pDesc->InputContentHeight : color->height());
     allocator_->InvalidateCurrentPass();
     auto data = allocator_->AllocatePass<TemporalDenoisedUpscaleEncoderData>();
+    data->clean_color = clean;
     data->type = EncoderType::TemporalDenoisedUpscale;
     data->scaler = scaler;
     data->fence = fence;
@@ -5726,6 +5912,7 @@ public:
       return;
     }
     Rc<TemporalScaler> scaler;
+    WMT::Reference<WMT::Texture> clean;
     std::lock_guard<dxmt::mutex> cache_lock(ScalerCacheMutex());
     auto &scaler_cache_ = ScalerCache();
     for (auto &e : scaler_cache_) {
@@ -5733,6 +5920,7 @@ public:
           e.out_w == output->width() && e.out_h == output->height() && e.color == input->pixelFormat() &&
           e.output == output->pixelFormat() && e.depth == depth->pixelFormat() && e.motion == mv_format) {
         scaler = e.scaler;
+        clean = UpscalerCleanColor(input, e.clean_color);
         break;
       }
     }
@@ -5754,13 +5942,18 @@ public:
       scaler = new TemporalScaler(device_->GetMTLDevice(), info);
       scaler_cache_.push_back({info.color_format, info.output_format, info.depth_format, mv_format,
                                bool(pDesc->AutoExposure), info.input_width, info.input_height, info.output_width,
-                               info.output_height, scaler});
+                               info.output_height, scaler, {}});
+      clean = UpscalerCleanColor(input, scaler_cache_.back().clean_color);
       WARN("TemporalUpscale (D3D12): MetalFX ", info.input_width, "x", info.input_height, " -> ",
            info.output_width, "x", info.output_height);
     }
 
+    if (clean)
+      SanitizeUpscalerColor(input, clean, pDesc->InputContentWidth ? pDesc->InputContentWidth : input->width(),
+                            pDesc->InputContentHeight ? pDesc->InputContentHeight : input->height());
     allocator_->InvalidateCurrentPass();
     auto data = allocator_->AllocatePass<TemporalUpscaleEncoderData>();
+    data->clean_input = clean;
     data->type = EncoderType::TemporalUpscale;
     data->scaler = scaler;
     data->input = input->view(input->fullView);

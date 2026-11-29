@@ -162,6 +162,8 @@ struct FrameInterpolateEncoderData : EncoderData {
   WMT::Reference<WMT::Object> interpolator;
   WMT::Reference<WMT::Fence> fence;
   WMT::Reference<WMT::Texture> prev_color;
+  WMT::Reference<WMT::Texture> next_color;      /* where this frame's colour is kept for the next interpolation */
+  WMT::Reference<WMT::Texture> output_override; /* when set, MetalFX writes here instead of output */
   WMT::Reference<WMT::Texture> fixed_motion; /* when set, used instead of motion */
   uint32_t color_width = 0;
   uint32_t color_height = 0;
@@ -173,6 +175,7 @@ struct TemporalDenoisedUpscaleEncoderData : EncoderData {
   WMT::Reference<WMT::Object> scaler;
   WMT::Reference<WMT::Fence> fence;
   TextureViewRef color, output, depth, motion, exposure;
+  WMT::Reference<WMT::Texture> clean_color; /* when set, used instead of color: non-finite values replaced */
   TextureViewRef diffuse_albedo, specular_albedo, normal, roughness, specular_hit_distance, reactive_mask;
   WMTFXTemporalDenoisedScalerProps props;
 };
@@ -180,6 +183,7 @@ struct TemporalDenoisedUpscaleEncoderData : EncoderData {
 struct TemporalUpscaleEncoderData : EncoderData {
   Rc<TemporalScaler> scaler;
   TextureViewRef input, output, depth, motion, exposure;
+  WMT::Reference<WMT::Texture> clean_input; /* when set, used instead of input: non-finite values replaced */
   WMTFXTemporalScalerProps props;
 };
 

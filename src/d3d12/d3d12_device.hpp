@@ -363,6 +363,9 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso_rt_write_header;
   WMT::Reference<WMT::ComputePipelineState> pso_fg_fix_motion_depth;
   WMT::Reference<WMT::ComputePipelineState> pso_fg_fix_motion_color;
+  WMT::Reference<WMT::ComputePipelineState> pso_fg_own_clear, pso_fg_own_splat_key, pso_fg_own_splat_index,
+      pso_fg_own_interp, pso_fg_own_fuse;
+  WMT::Reference<WMT::ComputePipelineState> pso_upscale_sanitize;
   /* frame generation pacing: the CPU time of the latest interpolation and the smoothed interval between rendered
    * frames (seconds); the swap chain keeps every presented frame on screen for half that interval */
   std::atomic<int64_t> fg_last_qpc{0};

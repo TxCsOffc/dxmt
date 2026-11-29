@@ -234,6 +234,12 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       make_cs("cs_rt_write_header", pso_rt_write_header);
       make_cs("cs_fg_fix_motion_depth", pso_fg_fix_motion_depth);
       make_cs("cs_fg_fix_motion_color", pso_fg_fix_motion_color);
+      make_cs("cs_fg_own_clear", pso_fg_own_clear);
+      make_cs("cs_fg_own_splat_key", pso_fg_own_splat_key);
+      make_cs("cs_fg_own_splat_index", pso_fg_own_splat_index);
+      make_cs("cs_fg_own_interp", pso_fg_own_interp);
+      make_cs("cs_fg_own_fuse", pso_fg_own_fuse);
+      make_cs("cs_upscale_sanitize", pso_upscale_sanitize);
     }
     if (GetMTLDevice().supportsRaytracing()) {
       rt_registry_.Initialize(this);

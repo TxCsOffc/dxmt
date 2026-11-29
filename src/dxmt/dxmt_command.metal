@@ -17,7 +17,9 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <metal_atomic>
 #include <metal_common>
+#include <metal_geometric>
 #include <metal_integer>
 #include <metal_texture>
 #include <metal_math>
@@ -1067,6 +1069,39 @@ struct DXMTRTWriteHeaderParams {
     dst[i] = p.words[i];
 }
 
+/* MetalFX temporal scalers pass bad input on: a single infinite pixel with auto exposure turns the whole output
+ * black and the exposure takes dozens of frames to come back, NaN and negative values leave black spots. DLSS
+ * tolerates them, so they are replaced (by the finite neighbours) before the scaler reads the colour. The exponent
+ * bits are tested directly: fast math may assume that isfinite() is always true. */
+static bool dxmt_finite3(float3 c) {
+  return all((as_type<uint3>(c) & 0x7f800000u) != 0x7f800000u);
+}
+
+[[kernel]] void cs_upscale_sanitize(
+    texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],
+    uint2 g [[thread_position_in_grid]]
+) {
+  float4 c = src.read(g);
+  if (!dxmt_finite3(c.rgb)) {
+    float3 sum = 0;
+    float n = 0;
+    const int2 near[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+    for (int i = 0; i < 4; i++) {
+      int2 q = clamp(int2(g) + near[i], int2(0), int2(src.get_width() - 1, src.get_height() - 1));
+      float3 v = src.read(uint2(q)).rgb;
+      if (dxmt_finite3(v)) {
+        sum += v;
+        n += 1.0f;
+      }
+    }
+    c.rgb = n > 0.0f ? sum / n : float3(0.0f);
+  }
+  c.rgb = clamp(c.rgb, 0.0f, 64000.0f);
+  if ((as_type<uint>(c.a) & 0x7f800000u) == 0x7f800000u)
+    c.a = 1.0f;
+  dst.write(c, g);
+}
+
 /* Frame generation: motion vectors for MetalFX in pixels. DLSS-G marks pixels without a motion vector with
  * DLSSG.MvecInvalidValue (-FLT_MAX, -inf once stored in a half texture); those get the camera motion that the
  * depth and DLSSG.ClipToPrevClip (row vector * matrix) give, the rest are scaled to pixels like MetalFX would. */
@@ -1185,6 +1220,8 @@ static float2 dxmt_fg_fixed_motion(uint2 gid, constant DXMTFGMotionParams &p, DX
     texture2d<float, access::read> mv [[texture(0)]],
     depth2d<float, access::read> depth [[texture(1)]],
     texture2d<float, access::write> dst [[texture(2)]],
+    texture2d<float, access::write> raw [[texture(3)]],
+    texture2d<float, access::write> depth_copy [[texture(4)]],
     constant DXMTFGMotionParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -1193,12 +1230,17 @@ static float2 dxmt_fg_fixed_motion(uint2 gid, constant DXMTFGMotionParams &p, DX
   DXMTFGReadMV read_mv{mv, uint2(p.mv_x, p.mv_y)};
   DXMTFGReadDepth read_depth{depth, uint2(p.depth_x, p.depth_y)};
   dst.write(float4(dxmt_fg_fixed_motion(gid, p, read_mv, read_depth), 0.0f, 0.0f), gid);
+  float d = read_depth(gid);
+  raw.write(float4(dxmt_fg_motion(read_mv(gid), d, gid, p), 0.0f, 0.0f), gid);
+  depth_copy.write(float4(d), gid);
 }
 
 [[kernel]] void cs_fg_fix_motion_color(
     texture2d<float, access::read> mv [[texture(0)]],
     texture2d<float, access::read> depth [[texture(1)]],
     texture2d<float, access::write> dst [[texture(2)]],
+    texture2d<float, access::write> raw [[texture(3)]],
+    texture2d<float, access::write> depth_copy [[texture(4)]],
     constant DXMTFGMotionParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -1207,4 +1249,256 @@ static float2 dxmt_fg_fixed_motion(uint2 gid, constant DXMTFGMotionParams &p, DX
   DXMTFGReadMV read_mv{mv, uint2(p.mv_x, p.mv_y)};
   DXMTFGReadDepthColor read_depth{depth, uint2(p.depth_x, p.depth_y)};
   dst.write(float4(dxmt_fg_fixed_motion(gid, p, read_mv, read_depth), 0.0f, 0.0f), gid);
+  float d = read_depth(gid);
+  raw.write(float4(dxmt_fg_motion(read_mv(gid), d, gid, p), 0.0f, 0.0f), gid);
+  depth_copy.write(float4(d), gid);
 }
+
+/* Frame generation, second interpolator. MetalFX only sees the current depth and vectors, so where the previous frame
+ * shows something else in front (behind a car, thin posts, lane markings next to them) it draws a second copy. Here
+ * every current pixel is moved half a vector to the in-between frame (nearest surface wins), each output pixel tries a
+ * few such vectors against both frames and both depth buffers, and the result replaces MetalFX's only where the two
+ * frames confirm it (cs_fg_own_fuse). Motion textures hold pixels of their own size, current -> previous. */
+struct DXMTFGOwnParams {
+  float c2p[16];
+  uint2 mv_size;
+  uint2 color_size;
+  uint reversed;
+  float diff_lo, diff_hi; /* score of a surface seen in one frame only; colour disagreement that stops blending */
+  float occ_tol;          /* relative depth margin for "something nearer covers this point" */
+  float conf_lo, conf_hi, conf_one;
+};
+
+static float dxmt_fg_nearness(float d, uint reversed) { return reversed ? d : 1.0f - d; }
+
+static float dxmt_fg_static_motion_depth(float2 q, float d, constant DXMTFGOwnParams &p, thread float2 &m) {
+  float2 size = float2(p.mv_size);
+  float2 ndc = float2((q.x + 0.5f) / size.x * 2.0f - 1.0f, 1.0f - (q.y + 0.5f) / size.y * 2.0f);
+  constant float4 *r = (constant float4 *)p.c2p;
+  float4 prev = ndc.x * r[0] + ndc.y * r[1] + d * r[2] + r[3];
+  if (!(abs(prev.w) > 1.0e-20f)) { m = 0; return d; }
+  float2 pn = prev.xy / prev.w;
+  m = float2((pn.x - ndc.x) * 0.5f * size.x, -(pn.y - ndc.y) * 0.5f * size.y);
+  return prev.z / prev.w;
+}
+
+/* splat key: depth in about 1.5 % steps (14 bits), then how close the moved pixel centre lands (8 bits) */
+static uint dxmt_fg_splat_key(float nearness_value, float2 target, float2 mid) {
+  float close = saturate(1.0f - 0.7f * length(target - mid));
+  return ((as_type<uint>(max(nearness_value, 0.0f)) >> 17) << 8) + uint(254.0f * close) + 1u;
+}
+
+[[kernel]] void cs_fg_own_clear(device uint *keys [[buffer(0)]], constant DXMTFGOwnParams &p [[buffer(2)]],
+                                uint2 g [[thread_position_in_grid]]) {
+  keys[g.y * p.mv_size.x + g.x] = 0u;
+}
+
+template <bool WriteIndex>
+static void dxmt_fg_splat(float2 m, float depth, uint2 g, device atomic_uint *keys, device atomic_uint *ids,
+                          constant DXMTFGOwnParams &p) {
+  if (!all(isfinite(m)))
+    return;
+  float2 mid = float2(g) + 0.5f * m;
+  if (!all(abs(mid) < 1.0e7f))
+    return;
+  int2 base = int2(floor(mid));
+  float n = dxmt_fg_nearness(depth, p.reversed);
+  for (int y = 0; y < 2; y++)
+    for (int x = 0; x < 2; x++) {
+      int2 t = base + int2(x, y);
+      if (any(t < 0) || any(t >= int2(p.mv_size)))
+        continue;
+      float2 e = abs(float2(t) - mid);
+      if (max(e.x, e.y) >= 1.0f)
+        continue;
+      uint key = dxmt_fg_splat_key(n, float2(t), mid), at = t.y * p.mv_size.x + t.x;
+      if (!WriteIndex)
+        atomic_fetch_max_explicit(keys + at, key, memory_order_relaxed);
+      else if (atomic_load_explicit(keys + at, memory_order_relaxed) == key)
+        atomic_store_explicit(ids + at, g.y * p.mv_size.x + g.x, memory_order_relaxed);
+    }
+}
+
+/* two passes instead of one 64-bit atomic (M1 has none): keys first, then whoever owns a key leaves its position */
+[[kernel]] void cs_fg_own_splat_key(
+    texture2d<float, access::read> mv [[texture(0)]], texture2d<float, access::read> depth [[texture(1)]],
+    device atomic_uint *keys [[buffer(0)]], device atomic_uint *ids [[buffer(1)]], constant DXMTFGOwnParams &p [[buffer(2)]],
+    uint2 g [[thread_position_in_grid]]) {
+  dxmt_fg_splat<false>(mv.read(g).xy, depth.read(g).x, g, keys, ids, p);
+}
+
+[[kernel]] void cs_fg_own_splat_index(
+    texture2d<float, access::read> mv [[texture(0)]], texture2d<float, access::read> depth [[texture(1)]],
+    device atomic_uint *keys [[buffer(0)]], device atomic_uint *ids [[buffer(1)]], constant DXMTFGOwnParams &p [[buffer(2)]],
+    uint2 g [[thread_position_in_grid]]) {
+  dxmt_fg_splat<true>(mv.read(g).xy, depth.read(g).x, g, keys, ids, p);
+}
+
+static float3 dxmt_fg_catmull(texture2d<float, access::sample> t, float2 pos) {
+  constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);
+  float2 c = floor(pos - 0.5f) + 0.5f, f = pos - c;
+  float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f)), w1 = 1.0f + f * f * (-2.5f + 1.5f * f),
+         w2 = f * (0.5f + f * (2.0f - 1.5f * f)), w3 = f * f * (-0.5f + 0.5f * f);
+  float2 w12 = w1 + w2, t0 = c - 1.0f, t3 = c + 2.0f, t12 = c + w2 / w12;
+  float3 r = t.sample(s, float2(t12.x, t0.y)).rgb * (w12.x * w0.y) + t.sample(s, float2(t0.x, t12.y)).rgb * (w0.x * w12.y) +
+             t.sample(s, float2(t12.x, t12.y)).rgb * (w12.x * w12.y) + t.sample(s, float2(t3.x, t12.y)).rgb * (w3.x * w12.y) +
+             t.sample(s, float2(t12.x, t3.y)).rgb * (w12.x * w3.y);
+  float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return max(r / w, 0.0f);
+}
+
+struct DXMTFGCand { float2 m; float n_cur, n_prv; float bias; };
+
+[[kernel]] void cs_fg_own_interp(
+    texture2d<float, access::sample> cur [[texture(0)]], texture2d<float, access::sample> prv [[texture(1)]],
+    texture2d<float, access::read> mv [[texture(2)]], texture2d<float, access::read> dcur [[texture(3)]],
+    texture2d<float, access::read> dprv [[texture(4)]], texture2d<float, access::write> out [[texture(5)]],
+    texture2d<float, access::write> conf [[texture(6)]],
+    device const uint *keys [[buffer(0)]], device const uint *ids [[buffer(1)]], constant DXMTFGOwnParams &p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);
+  float2 mvs = float2(p.mv_size), cs = float2(p.color_size), to_color = cs / mvs;
+  float2 pos = (float2(g) + 0.5f) / to_color;          // in motion texture pixels, pixel centres at .5
+  int2 hi = int2(p.mv_size) - 1;
+  int2 t = clamp(int2(pos), int2(0), hi);
+
+  uint2 own_idx = uint2(t);
+  auto from_pixel = [&](uint idx, float bias) {
+    idx = min(idx, p.mv_size.x * p.mv_size.y - 1u);
+    uint2 src = uint2(idx % p.mv_size.x, idx / p.mv_size.x);
+    float2 m = mv.read(src).xy;
+    if (!all(isfinite(m))) m = 0;
+    float d = dcur.read(src).x;
+    float2 sm;
+    float expected = dxmt_fg_static_motion_depth(float2(src), d, p, sm);
+    bool is_static = length(m - sm) < max(2.0f, 0.1f * length(sm));
+    return DXMTFGCand{m, dxmt_fg_nearness(d, p.reversed), dxmt_fg_nearness(is_static ? expected : d, p.reversed), bias};
+  };
+  auto covered = [&](texture2d<float, access::read> dt, float2 at, float nn) {
+    int2 base = int2(floor(at - 0.5f));
+    float far_n = INFINITY;
+    for (int y = 0; y < 2; y++)
+      for (int x = 0; x < 2; x++)
+        far_n = min(far_n, dxmt_fg_nearness(dt.read(uint2(clamp(base + int2(x, y), int2(0), hi))).x, p.reversed));
+    return far_n > nn * (1.0f + p.occ_tol) + 1.0e-7f;
+  };
+  float2 bm = 0;
+  float best = INFINITY, best_err = 1.0f;
+  bool bva = false, bvb = false;
+  auto consider = [&](DXMTFGCand cd, float order) {
+    float2 a = pos - 0.5f * cd.m, b = pos + 0.5f * cd.m;
+    bool va = all(a >= 0.0f) && all(a < mvs) && !covered(dcur, a, cd.n_cur);
+    bool vb = all(b >= 0.0f) && all(b < mvs) && !covered(dprv, b, cd.n_prv);
+    float score;
+    if (va && vb) {
+      float e = 0;
+      const float2 tap[5] = {float2(0, 0), float2(3, 1), float2(-1, 3), float2(-3, -1), float2(1, -3)};
+      float lum = 0;
+      for (int k = 0; k < 5; k++) {
+        float3 ac = cur.sample(s, a * to_color + tap[k]).rgb;
+        float3 d = abs(ac - prv.sample(s, b * to_color + tap[k]).rgb);
+        e += (d.x + d.y + d.z) / 3.0f;
+        if (k == 0) lum = dot(ac, float3(0.3f, 0.6f, 0.1f));
+      }
+      score = e / 5.0f / (0.15f + lum) * 0.5f;
+    } else if (va || vb) {
+      score = p.diff_lo;      // seen in one frame only
+    } else {
+      score = 1.0f + order * 0.01f;
+    }
+    if (score + cd.bias < best) { best = score + cd.bias; best_err = score; bm = cd.m; bva = va; bvb = vb; }
+  };
+
+  // 1: the nearest surface that moves through this midpoint pixel
+  uint at_idx = t.y * p.mv_size.x + t.x;
+  uint key = keys[at_idx], key_src = key ? ids[at_idx] : 0u;
+  if (key) consider(from_pixel(key_src, 0.0f), 0.0f);
+  if (!(bva && bvb && best_err < p.conf_lo)) {
+    // 2: the farthest surface moving through the neighbourhood (background next to an edge, or around a hole)
+    uint far_at = 0;
+    uint far_z = 0xffffffffu;
+    const int2 dir[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};
+    for (int k = 0; k < 8; k++)
+      for (int r = key ? 8 : 1; r <= 128; r *= 2) {
+        int2 q = t + dir[k] * r;
+        if (any(q < 0) || any(q > hi)) break;
+        uint qi = q.y * p.mv_size.x + q.x, v = keys[qi];
+        if (v == 0) continue;
+        if ((v >> 8) < far_z) { far_z = v >> 8; far_at = qi; }
+        if (!key || r >= 32) break;
+      }
+    if (far_z != 0xffffffffu && (!key || ids[far_at] != key_src)) consider(from_pixel(ids[far_at], key ? 0.06f : 0.0f), 1.0f);
+    // 3: winners a few pixels away: thin geometry and ragged edges pick the vector that explains both frames
+    const int2 near[4] = {int2(3, 0), int2(-3, 0), int2(0, 3), int2(0, -3)};
+    for (int k = 0; k < 4; k++) {
+      int2 q = clamp(t + near[k], int2(0), hi);
+      uint qi = q.y * p.mv_size.x + q.x;
+      if (keys[qi] != 0 && (!key || ids[qi] != key_src)) consider(from_pixel(ids[qi], 0.04f), 2.0f);
+    }
+    // 4: this pixel's own vector (surfaces that barely move relative to the screen)
+    consider(from_pixel(own_idx.y * p.mv_size.x + own_idx.x, 0.08f), 3.0f);
+    // 5: camera motion of the background depth seen here
+    float2 sm;
+    float d = dcur.read(own_idx).x;
+    float expected = dxmt_fg_static_motion_depth(pos - 0.5f, d, p, sm);
+    consider(DXMTFGCand{sm, dxmt_fg_nearness(d, p.reversed), dxmt_fg_nearness(expected, p.reversed), 0.08f}, 4.0f);
+  }
+
+  float2 m = bm;
+  float2 a = pos - 0.5f * m, b = pos + 0.5f * m;
+  float3 ca = dxmt_fg_catmull(cur, a * to_color), cb = dxmt_fg_catmull(prv, b * to_color);
+  float wa = bva ? 1.0f : 0.0f, wb = bvb ? 1.0f : 0.0f;
+  if (!bva && !bvb) {
+    // seen in neither frame (leaving the screen behind something): the current frame smeared along the part of the
+    // path that stays on screen, which reads as motion blur
+    float2 away = -0.5f * m, room = select(pos, mvs - pos, away > 0.0f);
+    float2 f = room / max(abs(away), float2(1.0e-3f));
+    float k = saturate(min(f.x, f.y));
+    float3 sum = 0;
+    for (int i = 0; i < 5; i++)
+      sum += dxmt_fg_catmull(cur, (pos + away * k * (0.35f + 0.65f * float(i) / 4.0f)) * to_color);
+    out.write(float4(sum / 5.0f, 1), g);
+    conf.write(float4(0), g);
+    return;
+  }
+  float3 df = abs(ca - cb);
+  float dis = smoothstep(p.diff_hi, p.diff_hi * 3.0f, max(df.x, max(df.y, df.z)));
+  if (wa >= wb) wb *= 1.0f - dis; else wa *= 1.0f - dis;
+  out.write(float4((ca * wa + cb * wb) / (wa + wb), 1), g);
+  conf.write(float4(bva && bvb ? 1.0f - smoothstep(p.conf_lo, p.conf_hi, best_err) : p.conf_one), g);
+}
+
+/* own result where it is confirmed by both frames, MetalFX elsewhere (confidence softened over 5x5 to hide seams),
+ * then the HUD of the real frame on top when the game hands it over already composited (backbuffer != HUD-less) */
+[[kernel]] void cs_fg_own_fuse(
+    texture2d<float, access::read> fx [[texture(0)]], texture2d<float, access::read> own [[texture(1)]],
+    texture2d<float, access::read> conf [[texture(2)]], texture2d<float, access::read> backbuffer [[texture(3)]],
+    texture2d<float, access::read> hudless [[texture(4)]], texture2d<float, access::write> out [[texture(5)]],
+    constant uint2 &flags [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { /* paste the HUD, use own result */
+  int2 hi = int2(conf.get_width(), conf.get_height()) - 1;
+  float c = 0;
+  if (!flags.y) { /* no history yet: MetalFX alone */
+    float4 f = fx.read(g);
+    if (flags.x) {
+      float4 bb = backbuffer.read(g);
+      float3 diff = bb.rgb - hudless.read(g).rgb;
+      if (max(abs(diff.x), max(abs(diff.y), abs(diff.z))) > 0.004f)
+        f.rgb = bb.rgb;
+    }
+    out.write(float4(f.rgb, 1.0f), g);
+    return;
+  }
+  const int2 tap[9] = {int2(0, 0), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2), int2(2, 2), int2(-2, 2), int2(2, -2), int2(-2, -2)};
+  for (int i = 0; i < 9; i++)
+    c += conf.read(uint2(clamp(int2(g) + tap[i], int2(0), hi))).x;
+  c = min(c / 9.0f, conf.read(g).x + 0.25f);
+  float4 r = float4(mix(fx.read(g).rgb, own.read(g).rgb, c), 1.0f);
+  if (flags.x) {
+    float4 bb = backbuffer.read(g);
+    float3 diff = bb.rgb - hudless.read(g).rgb;
+    float d = max(abs(diff.x), max(abs(diff.y), abs(diff.z)));
+    if (d > 0.004f) /* translucent HUD keeps the moving scene under it, opaque HUD is copied */
+      r.rgb = mix(saturate(r.rgb + diff), bb.rgb, smoothstep(0.02f, 0.15f, d));
+  }
+  out.write(r, g);
+}
+/* DXMT_FG_END */
