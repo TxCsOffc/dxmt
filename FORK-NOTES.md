@@ -33,6 +33,24 @@ Forza Horizon 6 on an Apple M5 Max (Wine 11.18 arm64 + FEX, Highball).
 - **Clears folded into the next render pass** (load action clear), pooled indirect command buffers, no redundant
   pipeline state sets, encoder labels only while profiling.
 
+## Later work (2026-11-29)
+
+Measured on an Apple M5 Max. The in-game figures come from Instruments traces of Forza Horizon 6 at 1920x1200;
+the others from synthetic test programs that are not part of this repository.
+
+- **Submission thread and early commits:** command lists are encoded off the application's thread and committed
+  while the frame is still being encoded. In the game the GPU was busy 51% of the time before both changes and
+  87% with them (different scenes, so not a frame rate comparison).
+- **Ray tracing shaders:** 1040 of the game's 1299 any hit shaders have no effect and the other 259 have 81
+  different bodies. The former are left out and identical hit shaders share one function. Synthetic scene with
+  600 hit groups: shadow rays about 1.25x faster, closest hit rays 1.16x, pipeline creation 1.26x. The picture
+  of the sharing test is bit identical with the optimisation off and on. A higher frame rate was seen in the
+  game; it has not been measured there.
+- **Fixes:** a single infinite pixel blacking out the DLSS output, the Steam overlay drawn twice on a Present,
+  copies of RGB9E5 / RG11B10 textures changing.
+- **Frame generation:** a second interpolator after MetalFX. A small improvement on captured frames
+  (28.06 -> 28.32 dB against held-out frames); thin doubled edges remain.
+
 ## Switches (environment variables)
 
 | variable | effect |
@@ -45,7 +63,18 @@ Forza Horizon 6 on an Apple M5 Max (Wine 11.18 arm64 + FEX, Highball).
 | `DXMT_PASS_LABELS=1` | Metal encoder labels (application PIX events, shader hashes) |
 | `DXMT_AIR_DUMP=C:\dir\` | save the AIR of every compiled shader |
 
-Live settings are read from `C:\highball\live.txt` (frame generation fix, DLSS jitter sign, pass labels).
+Live settings are read from `C:\highball\live.txt`, one `name value` per line:
+
+| name | default | effect |
+|---|---|---|
+| `async_submit` | 1 | encode on the submission thread (also `DXMT_ASYNC_SUBMIT=0`) |
+| `commit_ms` | 0.05 | commit encoded work this often while encoding; 0 = only at the end |
+| `rt_optimize` | 1 | leave out any hit shaders without effect, share identical hit shaders (read when the pipeline is created) |
+| `fg_mode` | 1 | 0 = MetalFX frame interpolation alone |
+| `fg_fix` | 4 | disocclusion fix of the frame generation |
+| `dlss_sanitize` | 1 | replace non-finite colour before the temporal upscaler |
+| `dlss_jitter_x`, `dlss_jitter_y` | -1 | DLSS jitter sign |
+| `label_passes` | 0 | name Metal passes after their shaders for profiling |
 
 ## Building
 
