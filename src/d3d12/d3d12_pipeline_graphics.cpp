@@ -356,6 +356,11 @@ public:
     HRESULT hr;
     MTL_DXGI_FORMAT_DESC format_desc;
     uint32_t effective_dual_source_rtvs = 0;
+
+    if (!pDesc->PS.pShaderBytecode) {
+      ref_ps.PixelShader = {};
+    }
+
     for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
       if (pDesc->RTVFormats[i] == DXGI_FORMAT_UNKNOWN)
         continue;
@@ -367,6 +372,13 @@ public:
         return hr;
       }
       rt.pixel_format = format_desc.PixelFormat;
+
+      /* not written by the pixel shader: keep the format, so the pipeline matches a pass with this target bound and
+         needs no attachment variant */
+      if (!(ref_ps.PixelShader.ValidRenderTargets & (1 << i))) {
+        rt.write_mask = 0;
+        continue;
+      }
 
       auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
 
@@ -1109,6 +1121,11 @@ public:
     WMTMeshRenderPipelineInfo info;
     WMT::InitializeMeshRenderPipelineInfo(info);
 
+    if (pDesc->PS.pShaderBytecode) {
+      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+        return hr;
+    }
+
     bool dual_source_blending = false;
 
     if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
@@ -1119,8 +1136,6 @@ public:
 
       std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
 
-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
-        return hr;
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
       data_ps.disable_depth_output = (info.depth_pixel_format == WMTPixelFormatInvalid);
@@ -1393,6 +1408,11 @@ public:
     WMTMeshRenderPipelineInfo info;
     WMT::InitializeMeshRenderPipelineInfo(info);
 
+    if (pDesc->PS.pShaderBytecode) {
+      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+        return hr;
+    }
+
     bool dual_source_blending = false;
 
     if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
@@ -1403,8 +1423,6 @@ public:
 
       std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
 
-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
-        return hr;
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
       data_ps.disable_depth_output = (info.depth_pixel_format == WMTPixelFormatInvalid);

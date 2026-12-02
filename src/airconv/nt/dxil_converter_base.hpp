@@ -60,6 +60,7 @@ private:
   int8_t has_coherent_uav_ = -1;
   bool ShaderHasGloballyCoherentUAV(const llvm::Module &M);
   void EmitCoherentAtomicFence();
+  uint32_t output_control_point_count_ = 0;
   llvm::DenseMap<const llvm::Value *, llvm::Value *> value_map_;
   llvm::DenseMap<const llvm::BasicBlock *, llvm::BasicBlock *> block_map_;
   llvm::DenseMap<const llvm::BasicBlock *, llvm::BasicBlock *> exit_block_map_;

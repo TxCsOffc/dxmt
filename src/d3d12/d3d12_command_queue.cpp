@@ -909,6 +909,15 @@ public:
             }
             pending_clears.clear();
           }
+          if (data->cmd_prepass_tail != (wmtcmd_base *)&data->cmd_prepass_head) {
+            auto prepass = cmdbuf.computeCommandEncoder(false);
+            if (pass_labels)
+              prepass.setLabel(WMT::String::string("ExecuteIndirect prepass", WMTUTF8StringEncoding));
+            prepass.waitForFence(fence_);
+            prepass.encodeCommands(&data->cmd_prepass_head);
+            prepass.updateFence(fence_);
+            prepass.endEncoding();
+          }
           WMT::RenderCommandEncoder encoder;
           if (data->end_timestamp_heap) {
             WMTSampleBufferAttachmentInfo attachment{};
@@ -927,7 +936,9 @@ public:
           if (data->label)
             if (pass_labels)
               encoder.setLabel(WMT::String::string(data->label, WMTUTF8StringEncoding));
-          encoder.waitForFence(fence_, WMTRenderStageVertex);
+          encoder.waitForFence(
+              fence_, WMTRenderStages(WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh)
+          );
           encoder.encodeCommands(&data->cmd_head);
           encoder.updateFence(fence_, WMTRenderStageFragment);
           encoder.endEncoding();
