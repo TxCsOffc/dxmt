@@ -1,0 +1,54 @@
+name: Bug report
+description: A game or program that misbehaves with this fork
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is for the fork only. If the problem also happens with the original DXMT, it does not come from this fork.
+  - type: input
+    id: game
+    attributes:
+      label: Game or program
+      placeholder: Name, store and version
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: "MacBook Pro M5 Max, macOS 27.2"
+    validations:
+      required: true
+  - type: input
+    id: wine
+    attributes:
+      label: Wine and how you run it
+      placeholder: "Highball, Wine 11.23 arm64 with FEX"
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Fork version
+      placeholder: Release name or commit
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what you expected
+      description: A screenshot or a short video helps with picture problems.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Graphics settings
+      description: Resolution, ray tracing, DLSS mode, frame generation, HDR. Does it go away when one of them is off?
+  - type: textarea
+    id: log
+    attributes:
+      label: DXMT log
+      description: Remove your user name from file paths before you post it.
+      render: text

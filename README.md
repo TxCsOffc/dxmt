@@ -18,7 +18,8 @@ artifacts, most of all at a low base frame rate.
 **Details:** [FORK-NOTES.md](FORK-NOTES.md) has the benchmarks, switches, build steps and the full list of changes.
 
 This fork is written with a lot of help from an AI assistant (Claude). Upstream does not accept AI-written code, so
-the work stays here. Please do not report its problems to the DXMT developer.
+the work stays here. Please report problems in [this fork's issues](https://github.com/TxCsOffc/dxmt/issues), not to
+the DXMT developer.
 
 The original README follows.
 
