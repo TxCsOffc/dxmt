@@ -732,6 +732,16 @@ public:
 
       pso = metal.newRenderPipelineState(info, err);
 
+      if (!pso && info.support_indirect_command_buffers && err &&
+          std::string_view(err.description().getUTF8String()).find("indirect command buffers") != std::string_view::npos) {
+        WARN_ONCE("CreatePipelineState: ", err.description().getUTF8String(),
+                  "; pipelines like this are created without indirect command buffer support");
+        info.support_indirect_command_buffers = false;
+        no_indirect_commands = true;
+        err = {};
+        pso = metal.newRenderPipelineState(info, err);
+      }
+
       if (!pso && use_varying_link) {
         /* the exact width varyings of the two stages did not match: build it again with full vectors */
         WARN("CreatePipelineState: exact width varyings failed (", err.description().getUTF8String(),

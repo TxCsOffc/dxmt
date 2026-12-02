@@ -30,6 +30,7 @@ to_shader_scaler(ComponentType type) {
   case ComponentType::I32:
     return ScalerDataType::Int;
   case ComponentType::U32:
+  case ComponentType::I1:
     return ScalerDataType::Uint;
   case ComponentType::F32:
   case ComponentType::SNormF32:
@@ -269,6 +270,15 @@ to_signature_msl_type(ComponentType type) {
     return air::msl_short4;
   case ComponentType::U16:
     return air::msl_ushort4;
+  /* a bool crosses stages as a 32-bit integer; unorm and snorm only say which range a float has */
+  case ComponentType::I1:
+    return air::msl_uint4;
+  case ComponentType::UNormF32:
+  case ComponentType::SNormF32:
+    return air::msl_float4;
+  case ComponentType::UNormF16:
+  case ComponentType::SNormF16:
+    return air::msl_half4;
   default:
     return std::nullopt;
   }
@@ -451,7 +461,9 @@ initialize_vertex_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
                       .raster_order_group = {},
                   }
               );
-              bool store_as_half = element.component_type == ComponentType::F16;
+              bool store_as_half = element.component_type == ComponentType::F16 ||
+                                   element.component_type == ComponentType::UNormF16 ||
+                                   element.component_type == ComponentType::SNormF16;
               ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
                 return io.PullVertexInput(vbuf_table, reg, mask, element_info, slot_mask, store_as_half);
               });
@@ -642,7 +654,9 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       auto msl_type = to_signature_msl_type(element.component_type);
       auto interpolation = to_air_interpolation(element.interpolation);
       if (!msl_type)
-        return unsupported("dxil: unsupported pixel shader input component type");
+        return unsupported(
+            "dxil: unsupported pixel shader input component type " + std::to_string(unsigned(element.component_type))
+        );
       if (!interpolation)
         return unsupported("dxil: unsupported interpolation mode");
       for (unsigned row = 0; row < element.rows; row++) {
@@ -783,11 +797,13 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
           break;
         }
         bool float_output = std::visit([](auto t) { return t.get_name(); }, *inferred_type) == "float4";
-        if (component_type == ComponentType::F32 && (ctx.unorm_output_reg_mask & (1u << reg)))
+        const bool float32 = component_type == ComponentType::F32 || component_type == ComponentType::UNormF32 ||
+                             component_type == ComponentType::SNormF32;
+        if (float32 && (ctx.unorm_output_reg_mask & (1u << reg)))
           ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
             return io.PopulateOutputFixUnorm(reg, mask, ret, out);
           });
-        else if (component_type == ComponentType::F32 && float_output && clamp_max[0] != 0)
+        else if (float32 && float_output && clamp_max[0] != 0)
           ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
             return io.PopulateOutputClampFloat(reg, mask, ret, out, clamp_max.data());
           });

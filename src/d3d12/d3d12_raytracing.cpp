@@ -21,6 +21,7 @@
 #include "dxmt_buffer.hpp"
 #include "log/log.hpp"
 #include "util_math.hpp"
+#include <algorithm>
 #include <cstring>
 
 namespace dxmt {
@@ -220,7 +221,7 @@ MTLD3D12AccelerationStructureRegistry::RebuildVATableLocked() {
 std::shared_ptr<ASRecord>
 MTLD3D12AccelerationStructureRegistry::GetOrAllocateAS(
     D3D12_GPU_VIRTUAL_ADDRESS va, uint64_t required_size, bool is_tlas, uint32_t min_sidecar_instances,
-    uint64_t backing_va_start, uint64_t backing_va_end, WMT::Buffer *out_sidecar
+    uint64_t backing_va_start, uint64_t backing_va_end, WMT::Buffer *out_sidecar, VATableWrites *out_table_writes
 ) {
   uint64_t alloc_size = std::max<uint64_t>(align(required_size, 256), 256);
   std::unique_lock<dxmt::mutex> lock(mutex_);
@@ -258,9 +259,29 @@ MTLD3D12AccelerationStructureRegistry::GetOrAllocateAS(
   /* this runs while a command list is recorded; lists recorded before it, which may use the old allocation, can
      reach the GPU a frame or two later, and a frame takes many command buffers: leave it resident well past that */
   uint64_t retire_at = (device_ ? device_->GetSubmittedCmdBufSeq() : 0) + 512;
+  /* A key already in the table may be looked up by recorded work that has not run yet: its new value is written
+     by the GPU at the build (out_table_writes). Without a caller to do that, it is written here as before. */
+  auto set_value = [&](uint64_t key, uint64_t val, bool key_known) {
+    if (key_known && out_table_writes && out_table_writes->count < 2) {
+      out_table_writes->key[out_table_writes->count] = key;
+      out_table_writes->val[out_table_writes->count] = val;
+      out_table_writes->count++;
+    } else {
+      UpsertVATableLocked(key, val);
+    }
+  };
+
   if (!rec->mtl_as || rec->size < alloc_size) {
-    if (rec->mtl_as)
+    bool replacing = bool(rec->mtl_as);
+    if (replacing) {
       retired_allocations_.push_back({retire_at, rec->mtl_as});
+      /* instance counts and geometry grow a little at a time while a game streams its world: leave room, so the
+         structure is not replaced at every new maximum */
+      alloc_size = std::max<uint64_t>(alloc_size, align<uint64_t>(rec->size + rec->size / 2, 256));
+      if (RTWarnBudget())
+        WARN("acceleration structure at VA 0x", std::hex, va, std::dec, (is_tlas ? " (top level)" : " (bottom level)"),
+             " outgrew ", rec->size, " bytes, reallocated with ", alloc_size);
+    }
     auto new_as = device_->GetMTLDevice().newAccelerationStructure(alloc_size);
     if (!new_as)
       return nullptr;
@@ -268,14 +289,15 @@ MTLD3D12AccelerationStructureRegistry::GetOrAllocateAS(
     rec->mtl_as = new_as;
     rec->gpu_resource_id = new_as.gpuResourceID();
     rec->size = new_as.size();
-    UpsertVATableLocked(va, rec->gpu_resource_id);
+    set_value(va, rec->gpu_resource_id, replacing);
   }
 
   if (is_tlas && min_sidecar_instances > 0 &&
       (!rec->sidecar || rec->sidecar_capacity < min_sidecar_instances)) {
-    if (rec->sidecar)
+    bool replacing = bool(rec->sidecar);
+    if (replacing)
       retired_allocations_.push_back({retire_at, rec->sidecar});
-    uint32_t new_cap = std::max<uint32_t>(min_sidecar_instances, 64u);
+    uint32_t new_cap = std::max<uint32_t>({min_sidecar_instances, 64u, rec->sidecar_capacity + rec->sidecar_capacity / 2});
     WMTBufferInfo binfo{};
     binfo.length = align<size_t>(size_t(new_cap) * sizeof(uint32_t), 256);
     binfo.options = WMTResourceStorageModeShared;
@@ -285,7 +307,7 @@ MTLD3D12AccelerationStructureRegistry::GetOrAllocateAS(
       rec->sidecar = new_sc;
       rec->sidecar_gpu_addr = binfo.gpu_address;
       rec->sidecar_capacity = new_cap;
-      UpsertVATableLocked(va | kSidecarKeyBit, rec->sidecar_gpu_addr);
+      set_value(va | kSidecarKeyBit, rec->sidecar_gpu_addr, replacing);
     }
   }
   if (is_tlas && min_sidecar_instances > 0)

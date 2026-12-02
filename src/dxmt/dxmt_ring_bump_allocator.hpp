@@ -195,8 +195,9 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
       break;
     auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
                    front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
-    auto adhoc = front.total_size != BlockSize;
-    if (expired || adhoc) {
+    /* blocks larger than BlockSize (one allocation that did not fit) age like the others: the same large copy
+       usually comes again next frame, and allocating a new GPU buffer of that size every time costs more */
+    if (expired) {
       // can be deallocated
       fifo.pop();
       continue;
@@ -214,8 +215,8 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
   while (!fifo.empty()) {
     auto &front = fifo.front();
     if (front.last_used_seq_id < coherent_id) {
-      if (front.total_size != BlockSize) {
-        fifo.pop();
+      if (front.total_size < block_size && front.total_size != BlockSize) {
+        fifo.pop(); /* a large block too small for this one */
         continue;
       } else if (front.total_size >= block_size) {
         front.last_used_seq_id = seq_id;

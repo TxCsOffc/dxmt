@@ -208,6 +208,9 @@ public:
   float depth_bias_clamp;
   uint32_t forced_sample_count;
   bool is_geometry = 0;
+  /* Metal refused the pipeline with indirect command buffer support (a fragment shader with rasterizer ordered
+     views): it exists without, so ExecuteIndirect cannot execute it from an indirect command buffer */
+  bool no_indirect_commands = false;
   bool is_tess = 0;
   bool is_conservative = false;
   uint32_t debug_id = 0; /* DebugPsoFilter id, 0 when disabled */
@@ -361,6 +364,7 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_depth;
   WMT::Reference<WMT::ComputePipelineState> pso_prepare_emulated_indirect_draw;
   WMT::Reference<WMT::ComputePipelineState> pso_rt_convert_instances;
+  WMT::Reference<WMT::ComputePipelineState> pso_rt_set_va_slots;
   WMT::Reference<WMT::ComputePipelineState> pso_rt_write_u64;
   WMT::Reference<WMT::ComputePipelineState> pso_rt_write_header;
   WMT::Reference<WMT::ComputePipelineState> pso_fg_fix_motion_depth;

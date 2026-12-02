@@ -75,7 +75,9 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   default:
     return E_INVALIDARG;
   case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    if (Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))
+    /* depth-stencil formats are valid for 1D textures (FC 27 creates a 1x1 D32_FLOAT one), block compressed ones
+       are not */
+    if (Format.Flag & MTL_DXGI_FORMAT_BC)
       return E_INVALIDARG;
     InfoOut.width = Desc.Width;
     InfoOut.height = 1;

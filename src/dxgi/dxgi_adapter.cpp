@@ -240,13 +240,16 @@ public:
   HRESULT STDMETHODCALLTYPE
   RegisterHardwareContentProtectionTeardownStatusEvent(HANDLE event,
                                                        DWORD *cookie) override {
-    assert(0 && "TODO");
+    /* hardware content protection is never torn down here (there is none), so the event is never signalled */
+    if (!event || !cookie)
+      return E_INVALIDARG;
+    static std::atomic<DWORD> next_cookie{1};
+    *cookie = next_cookie.fetch_add(1);
+    return S_OK;
   }
 
   void STDMETHODCALLTYPE
-  UnregisterHardwareContentProtectionTeardownStatus(DWORD cookie) override {
-    assert(0 && "TODO");
-  }
+  UnregisterHardwareContentProtectionTeardownStatus(DWORD cookie) override {}
 
   HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(
       UINT NodeIndex, DXGI_MEMORY_SEGMENT_GROUP MemorySegmentGroup,

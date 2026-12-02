@@ -68,6 +68,16 @@ public:
     uint64_t val;
   };
 
+  /* Changed values of keys that work already recorded may look up. They must take effect in the GPU's order, at
+     the build that needs them, not when the command list is recorded: work recorded earlier and still to run would
+     otherwise trace a new, not yet built acceleration structure (ray traced effects flicker or drop out for a frame
+     whenever an acceleration structure outgrows its allocation). */
+  struct VATableWrites {
+    uint64_t key[2];
+    uint64_t val[2];
+    uint32_t count = 0;
+  };
+
   MTLD3D12AccelerationStructureRegistry() = default;
   ~MTLD3D12AccelerationStructureRegistry();
 
@@ -99,7 +109,7 @@ public:
   std::shared_ptr<ASRecord> GetOrAllocateAS(
       D3D12_GPU_VIRTUAL_ADDRESS va, uint64_t required_size, bool is_tlas,
       uint32_t min_sidecar_instances, uint64_t backing_va_start, uint64_t backing_va_end,
-      WMT::Buffer *out_sidecar = nullptr
+      WMT::Buffer *out_sidecar = nullptr, VATableWrites *out_table_writes = nullptr
   );
 
   std::shared_ptr<ASRecord> LookupAS(D3D12_GPU_VIRTUAL_ADDRESS va);

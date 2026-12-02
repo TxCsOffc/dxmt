@@ -14,6 +14,9 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
+#include <memory>
+#include <cctype>
 #define __NVAPI_EMPTY_SAL
 #include "nvapi.h"
 #include "nvapi_interface.h"
@@ -35,6 +38,39 @@ NvAPI_Initialize() {
   s_initialization_count++;
   return NVAPI_OK;
 };
+
+/* NvAPI_InitializeEx: the driver's newer entry point (Streamline and recent NVAPI SDK static libs try it before
+   NvAPI_Initialize). Its argument only selects internal init flags; the result is the same as NvAPI_Initialize. */
+NVAPI_INTERFACE
+NvAPI_InitializeEx(void *) {
+  return NvAPI_Initialize();
+}
+
+/* NvAPI_Diag_ReportCallStart / ReportCallReturn: the SDK's static lib reports every call it forwards to the driver
+   for the driver's own call tracing. There is no tracing here, so both just accept the report. */
+NVAPI_INTERFACE
+NvAPI_Diag_ReportCallStart(void *, void *, void *, void *) {
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_Diag_ReportCallReturn(void *, void *, void *, void *) {
+  return NVAPI_OK;
+}
+
+/* NvAPI_D3D12_SetFlipConfig and its capability query drive hardware flip metering (frame pacing done by the
+   display engine, used by DLSS frame generation on RTX 40+). Metal presents through CAMetalLayer and has no
+   flip metering, so both report NOT_SUPPORTED: Streamline then paces generated frames on the CPU, the path it
+   takes on drivers without flip metering. Neither touches its arguments. */
+NVAPI_INTERFACE
+NvAPI_D3D12_SetFlipConfig(void *, void *) {
+  return NVAPI_NOT_SUPPORTED;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_GetFlipConfigCaps(void *, void *) {
+  return NVAPI_NOT_SUPPORTED;
+}
 
 NVAPI_INTERFACE
 NvAPI_Unload() {
@@ -560,7 +596,9 @@ NvAPI_GPU_GetGpuCoreCount(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pCount) {
   if (!hPhysicalGpu || !pCount)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NOT_SUPPORTED;
+  /* CUDA cores of the AD102 that NvAPI_GPU_GetArchInfo reports */
+  *pCount = 16384;
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
@@ -568,7 +606,9 @@ NvAPI_GPU_GetBusId(NvPhysicalGpuHandle hPhysicalGpu, NvU32 *pBusId) {
   if (!hPhysicalGpu || !pBusId)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NOT_SUPPORTED;
+  /* the one GPU sits on the first PCI bus behind the root port, as a desktop card does */
+  *pBusId = 1;
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
@@ -576,7 +616,9 @@ NvAPI_GPU_GetBusType(NvPhysicalGpuHandle hPhysicalGpu, NV_GPU_BUS_TYPE *pBusType
   if (!hPhysicalGpu || !pBusType)
     return NVAPI_INVALID_ARGUMENT;
 
-  return NVAPI_NOT_SUPPORTED;
+  /* games tell a discrete card from an integrated one by this: Apple silicon has dedicated GPU memory bandwidth */
+  *pBusType = NVAPI_GPU_BUS_TYPE_PCI_EXPRESS;
+  return NVAPI_OK;
 }
 
 static WMT::Device
@@ -1065,17 +1107,360 @@ NvAPI_Stereo_SetDriverMode(NV_STEREO_DRIVER_MODE mode) {
   return NVAPI_STEREO_NOT_INITIALIZED;
 }
 
+/* Driver settings (DRS): a settings store of this process with the base (global) profile and the profiles and
+ * applications created in it. There are no predefined profiles, so every setting reads as the driver default
+ * (NVAPI_SETTING_NOT_FOUND) until it is set. NVIDIA Streamline needs a working session for DLSS Frame Generation
+ * ("Failed to initialize DRS"). */
+namespace drs {
+struct Profile {
+  NVDRS_PROFILE info{};
+  std::vector<NVDRS_APPLICATION> apps;
+  std::vector<NVDRS_SETTING> settings;
+};
+struct Store {
+  std::mutex mutex;
+  std::vector<std::unique_ptr<Profile>> profiles; /* [0] is the base profile */
+  Profile *global = nullptr;
+  Store() {
+    auto base = std::make_unique<Profile>();
+    base->info.version = NVDRS_PROFILE_VER;
+    const char *name = "Base Profile";
+    for (size_t i = 0; name[i]; i++)
+      base->info.profileName[i] = NvU16(name[i]);
+    base->info.isPredefined = 1;
+    base->info.gpuSupport.geforce = 1;
+    global = base.get();
+    profiles.push_back(std::move(base));
+  }
+  Profile *
+  find(NvDRSProfileHandle h) {
+    for (auto &p : profiles)
+      if ((void *)p.get() == (void *)h)
+        return p.get();
+    return nullptr;
+  }
+};
+Store &
+store() {
+  static Store s;
+  return s;
+}
+bool
+same_name(const NvU16 *a, const NvU16 *b) {
+  for (size_t i = 0; i < NVAPI_UNICODE_STRING_MAX; i++) {
+    NvU16 ca = a[i] < 128 ? NvU16(tolower(a[i])) : a[i], cb = b[i] < 128 ? NvU16(tolower(b[i])) : b[i];
+    if (ca != cb)
+      return false;
+    if (!ca)
+      return true;
+  }
+  return true;
+}
+/* the file name of a path: applications are matched by executable name */
+const NvU16 *
+base_name(const NvU16 *s) {
+  const NvU16 *b = s;
+  for (size_t i = 0; i < NVAPI_UNICODE_STRING_MAX && s[i]; i++)
+    if (s[i] == '\\' || s[i] == '/')
+      b = s + i + 1;
+  return b;
+}
+std::atomic<uintptr_t> next_session{0x5e550000};
+} // namespace drs
+
 NVAPI_INTERFACE
 NvAPI_DRS_CreateSession(NvDRSSessionHandle *phSession) {
   if (!phSession)
     return NVAPI_INVALID_ARGUMENT;
+  drs::store();
+  *phSession = (NvDRSSessionHandle)(drs::next_session.fetch_add(0x10));
+  return NVAPI_OK;
+}
 
-  return NVAPI_NOT_SUPPORTED;
+NVAPI_INTERFACE
+NvAPI_DRS_DestroySession(NvDRSSessionHandle hSession) {
+  return hSession ? NVAPI_OK : NVAPI_INVALID_HANDLE;
 }
 
 NVAPI_INTERFACE
 NvAPI_DRS_LoadSettings(NvDRSSessionHandle hSession) {
-  return NVAPI_NOT_SUPPORTED;
+  return hSession ? NVAPI_OK : NVAPI_INVALID_HANDLE;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_SaveSettings(NvDRSSessionHandle hSession) {
+  return hSession ? NVAPI_OK : NVAPI_INVALID_HANDLE;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_GetBaseProfile(NvDRSSessionHandle hSession, NvDRSProfileHandle *phProfile) {
+  if (!hSession || !phProfile)
+    return NVAPI_INVALID_ARGUMENT;
+  *phProfile = (NvDRSProfileHandle)drs::store().profiles[0].get();
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_GetCurrentGlobalProfile(NvDRSSessionHandle hSession, NvDRSProfileHandle *phProfile) {
+  if (!hSession || !phProfile)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  *phProfile = (NvDRSProfileHandle)st.global;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_SetCurrentGlobalProfile(NvDRSSessionHandle hSession, NvAPI_UnicodeString wszGlobalProfileName) {
+  if (!hSession)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  for (auto &p : st.profiles)
+    if (drs::same_name(p->info.profileName, wszGlobalProfileName)) {
+      st.global = p.get();
+      return NVAPI_OK;
+    }
+  return NVAPI_PROFILE_NOT_FOUND;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_GetProfileInfo(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NVDRS_PROFILE *pProfileInfo) {
+  if (!hSession || !pProfileInfo)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pProfileInfo->version != NVDRS_PROFILE_VER)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  *pProfileInfo = p->info;
+  pProfileInfo->numOfApps = NvU32(p->apps.size());
+  pProfileInfo->numOfSettings = NvU32(p->settings.size());
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_GetNumProfiles(NvDRSSessionHandle hSession, NvU32 *numOfProfiles) {
+  if (!hSession || !numOfProfiles)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  *numOfProfiles = NvU32(st.profiles.size());
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_EnumProfiles(NvDRSSessionHandle hSession, NvU32 index, NvDRSProfileHandle *phProfile) {
+  if (!hSession || !phProfile)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (index >= st.profiles.size())
+    return NVAPI_END_ENUMERATION;
+  *phProfile = (NvDRSProfileHandle)st.profiles[index].get();
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_FindProfileByName(NvDRSSessionHandle hSession, NvAPI_UnicodeString profileName, NvDRSProfileHandle *phProfile) {
+  if (!hSession || !phProfile)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  for (auto &p : st.profiles)
+    if (drs::same_name(p->info.profileName, profileName)) {
+      *phProfile = (NvDRSProfileHandle)p.get();
+      return NVAPI_OK;
+    }
+  return NVAPI_PROFILE_NOT_FOUND;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_CreateProfile(NvDRSSessionHandle hSession, NVDRS_PROFILE *pProfileInfo, NvDRSProfileHandle *phProfile) {
+  if (!hSession || !pProfileInfo || !phProfile)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pProfileInfo->version != NVDRS_PROFILE_VER)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  for (auto &p : st.profiles)
+    if (drs::same_name(p->info.profileName, pProfileInfo->profileName))
+      return NVAPI_PROFILE_NAME_IN_USE;
+  auto p = std::make_unique<drs::Profile>();
+  p->info = *pProfileInfo;
+  p->info.isPredefined = 0;
+  *phProfile = (NvDRSProfileHandle)p.get();
+  st.profiles.push_back(std::move(p));
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_DeleteProfile(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile) {
+  if (!hSession)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  for (size_t i = 1; i < st.profiles.size(); i++)
+    if ((void *)st.profiles[i].get() == (void *)hProfile) {
+      if (st.global == st.profiles[i].get())
+        st.global = st.profiles[0].get();
+      st.profiles.erase(st.profiles.begin() + i);
+      return NVAPI_OK;
+    }
+  return NVAPI_INVALID_HANDLE;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_CreateApplication(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NVDRS_APPLICATION *pApplication) {
+  if (!hSession || !pApplication)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  for (auto &q : st.profiles)
+    for (auto &a : q->apps)
+      if (drs::same_name(a.appName, pApplication->appName))
+        return NVAPI_EXECUTABLE_ALREADY_IN_USE;
+  NVDRS_APPLICATION app{};
+  memcpy(&app, pApplication, std::min<size_t>(sizeof(app), sizeof(*pApplication)));
+  app.version = NVDRS_APPLICATION_VER;
+  app.isPredefined = 0;
+  p->apps.push_back(app);
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_FindApplicationByName(NvDRSSessionHandle hSession, NvAPI_UnicodeString appName, NvDRSProfileHandle *phProfile,
+                                NVDRS_APPLICATION *pApplication) {
+  if (!hSession || !phProfile || !pApplication)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  const NvU16 *want = drs::base_name(appName);
+  for (auto &p : st.profiles)
+    for (auto &a : p->apps)
+      if (drs::same_name(drs::base_name(a.appName), want)) {
+        *phProfile = (NvDRSProfileHandle)p.get();
+        NvU32 version = pApplication->version;
+        memcpy(pApplication, &a, version == NVDRS_APPLICATION_VER ? sizeof(a) : sizeof(NVDRS_APPLICATION_V1));
+        pApplication->version = version;
+        return NVAPI_OK;
+      }
+  return NVAPI_EXECUTABLE_NOT_FOUND;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_SetSetting(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NVDRS_SETTING *pSetting) {
+  if (!hSession || !pSetting)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pSetting->version != NVDRS_SETTING_VER)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  NVDRS_SETTING s = *pSetting;
+  s.settingLocation = p == st.profiles[0].get() ? NVDRS_BASE_PROFILE_LOCATION : NVDRS_CURRENT_PROFILE_LOCATION;
+  s.isCurrentPredefined = 0;
+  for (auto &e : p->settings)
+    if (e.settingId == s.settingId) {
+      e = s;
+      return NVAPI_OK;
+    }
+  p->settings.push_back(s);
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_GetSetting(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NvU32 settingId, NVDRS_SETTING *pSetting) {
+  if (!hSession || !pSetting)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pSetting->version != NVDRS_SETTING_VER)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  /* a profile inherits what the base profile sets */
+  for (auto *q : {p, st.profiles[0].get()})
+    for (auto &e : q->settings)
+      if (e.settingId == settingId) {
+        *pSetting = e;
+        if (q != p)
+          pSetting->settingLocation = NVDRS_BASE_PROFILE_LOCATION;
+        return NVAPI_OK;
+      }
+  return NVAPI_SETTING_NOT_FOUND;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_EnumSettings(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NvU32 startIndex, NvU32 *settingsCount,
+                       NVDRS_SETTING *pSetting) {
+  if (!hSession || !settingsCount || !pSetting)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pSetting->version != NVDRS_SETTING_VER)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  if (startIndex >= p->settings.size()) {
+    *settingsCount = 0;
+    return NVAPI_END_ENUMERATION;
+  }
+  NvU32 n = std::min<NvU32>(*settingsCount, NvU32(p->settings.size() - startIndex));
+  for (NvU32 i = 0; i < n; i++)
+    pSetting[i] = p->settings[startIndex + i];
+  *settingsCount = n;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_DeleteProfileSetting(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NvU32 settingId) {
+  if (!hSession)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  for (size_t i = 0; i < p->settings.size(); i++)
+    if (p->settings[i].settingId == settingId) {
+      p->settings.erase(p->settings.begin() + i);
+      return NVAPI_OK;
+    }
+  return NVAPI_SETTING_NOT_FOUND;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_RestoreProfileDefault(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile) {
+  if (!hSession)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  auto *p = st.find(hProfile);
+  if (!p)
+    return NVAPI_INVALID_HANDLE;
+  p->settings.clear();
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_RestoreAllDefaults(NvDRSSessionHandle hSession) {
+  if (!hSession)
+    return NVAPI_INVALID_ARGUMENT;
+  auto &st = drs::store();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  for (auto &p : st.profiles)
+    p->settings.clear();
+  return NVAPI_OK;
 }
 
 LUID
@@ -1160,6 +1545,13 @@ nvapi_name_of(NvU32 id) {
   for (auto &iface : nvapi_interface_table)
     if (iface.id == id)
       return iface.func;
+  switch (id) { /* driver-internal entry points the public SDK header does not list */
+  case 0xad298d3f: return "NvAPI_InitializeEx";
+  case 0x33c7358c: return "NvAPI_Diag_ReportCallStart";
+  case 0x593e8644: return "NvAPI_Diag_ReportCallReturn";
+  case 0xf3148c42: return "NvAPI_D3D12_SetFlipConfig";
+  case 0x6194b19d: return "NvAPI_D3D12_GetFlipConfigCaps";
+  }
   return "?";
 }
 
@@ -1181,16 +1573,21 @@ extern "C" __cdecl void *nvapi_QueryInterface_impl(NvU32 id) {
   switch (id) {
   case 0x0150e828:
     return (void *)&NvAPI_Initialize;
-  case 0x33c7358c:
-  case 0x593e8644:
   case 0xad298d3f:
+    return (void *)&NvAPI_InitializeEx;
+  case 0x33c7358c:
+    return (void *)&NvAPI_Diag_ReportCallStart;
+  case 0x593e8644:
+    return (void *)&NvAPI_Diag_ReportCallReturn;
+  case 0xf3148c42:
+    return (void *)&NvAPI_D3D12_SetFlipConfig;
+  case 0x6194b19d:
+    return (void *)&NvAPI_D3D12_GetFlipConfigCaps;
   case 0xd7c61344:
   case 0xd44d3c4e:
   case 0x6d67533c:
   case 0xb7fbdbfa:
   case 0xc99f4a67:
-  case 0xf3148c42:
-  case 0x6194b19d:
     // unknown functions
     return nullptr;
   case 0x2926aaad:
@@ -1287,6 +1684,44 @@ extern "C" __cdecl void *nvapi_QueryInterface_impl(NvU32 id) {
     return (void *)&NvAPI_DRS_CreateSession;
   case 0x375dbd6b:
     return (void *)&NvAPI_DRS_LoadSettings;
+  case 0xdad9cff8:
+    return (void *)&NvAPI_DRS_DestroySession;
+  case 0xfcbc7e14:
+    return (void *)&NvAPI_DRS_SaveSettings;
+  case 0xda8466a0:
+    return (void *)&NvAPI_DRS_GetBaseProfile;
+  case 0x617bff9f:
+    return (void *)&NvAPI_DRS_GetCurrentGlobalProfile;
+  case 0x1c89c5df:
+    return (void *)&NvAPI_DRS_SetCurrentGlobalProfile;
+  case 0x61cd6fd6:
+    return (void *)&NvAPI_DRS_GetProfileInfo;
+  case 0x1dae4fbc:
+    return (void *)&NvAPI_DRS_GetNumProfiles;
+  case 0xbc371ee0:
+    return (void *)&NvAPI_DRS_EnumProfiles;
+  case 0x7e4a9a0b:
+    return (void *)&NvAPI_DRS_FindProfileByName;
+  case 0xcc176068:
+    return (void *)&NvAPI_DRS_CreateProfile;
+  case 0x17093206:
+    return (void *)&NvAPI_DRS_DeleteProfile;
+  case 0x4347a9de:
+    return (void *)&NvAPI_DRS_CreateApplication;
+  case 0xeee566b2:
+    return (void *)&NvAPI_DRS_FindApplicationByName;
+  case 0x577dd202:
+    return (void *)&NvAPI_DRS_SetSetting;
+  case 0x73bf8338:
+    return (void *)&NvAPI_DRS_GetSetting;
+  case 0xae3039da:
+    return (void *)&NvAPI_DRS_EnumSettings;
+  case 0xe4a26362:
+    return (void *)&NvAPI_DRS_DeleteProfileSetting;
+  case 0xfa5f6134:
+    return (void *)&NvAPI_DRS_RestoreProfileDefault;
+  case 0x5927b094:
+    return (void *)&NvAPI_DRS_RestoreAllDefaults;
   case 0x0ff07fde:
     return (void *)&NvAPI_GPU_GetAdapterIdFromPhysicalGpu;
   case 0x842b066e:

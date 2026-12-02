@@ -1057,6 +1057,37 @@ struct DXMTRTWriteU64Params {
   dst[1] = p.hi;
 }
 
+/* Value changes of acceleration structure table keys, in the GPU's order (see VATableWrites). Probes like
+ * dxmt_va_lookup; a key that is not found (the table was rebuilt on the CPU since) is left alone. */
+struct DXMTRTSetVASlotsParams {
+  ulong key[2];
+  ulong val[2];
+  uint count;
+};
+
+[[kernel]] void cs_rt_set_va_slots(
+    device ulong2 *va_table [[buffer(0)]],
+    constant DXMTRTSetVASlotsParams &p [[buffer(1)]]
+) {
+  for (uint i = 0; i < p.count && i < 2u; i++) {
+    ulong va = p.key[i];
+    if (va == 0ul)
+      continue;
+    ulong h = (va >> 8) ^ (va >> 24);
+    h *= 0x9E3779B97F4A7C15ul;
+    uint idx = uint(h ^ (h >> 32)) & 0xFFFFu;
+    for (uint step = 0; step < 256u; step++) {
+      device ulong2 &e = va_table[(idx + step) & 0xFFFFu];
+      if (e.x == va) {
+        e.y = p.val[i];
+        break;
+      }
+      if (e.x == 0ul)
+        break;
+    }
+  }
+}
+
 struct DXMTRTWriteHeaderParams {
   uint words[16]; // 64 bytes
 };

@@ -3605,9 +3605,13 @@ public:
       pending_indirect_stats_ops_.push_back(std::move(op));
     }
 
+    /* A pipeline without indirect command buffer support can only run Metal's own indirect draws. */
+    const bool native_only = pso_graphics_ && pso_graphics_->no_indirect_commands;
+
     /* A lone DRAW / DRAW_INDEXED argument with no count buffer and no predication has Metal's indirect layout. */
     if (!encode_binding && !pCountBuffer && !predication_active_ && sig->NumArgumentDescs == 1 &&
-        MaxCommandCount <= 64 && !DebugPsoFilter::get().flag(DebugPsoFilter::kNoNativeIndirect) &&
+        (native_only ? MaxCommandCount <= 4096
+                     : MaxCommandCount <= 64 && !DebugPsoFilter::get().flag(DebugPsoFilter::kNoNativeIndirect)) &&
         (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
          (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED && index_buffer))) {
       uint64_t arg_offset = 0;
@@ -3638,6 +3642,12 @@ public:
       }
     }
 
+    if (native_only) {
+      WARN_ONCE("ExecuteIndirect: draws skipped, the pipeline has no indirect command buffer support and the call needs "
+                "one (max ", MaxCommandCount, ", count buffer ", pCountBuffer ? 1 : 0, ", root arguments ",
+                encode_binding ? 1 : 0, ")");
+      return;
+    }
     auto cmd = allocator_->EncodeIndirectRenderCommand(
         sig, pso_graphics_->GetRenderPipelineVariant(topology_, pass_color_formats_), MaxCommandCount
     );
@@ -3971,6 +3981,37 @@ public:
 
   void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *cmd, const void *data, SIZE_T size) {}
   void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *cmd, const void *data, SIZE_T size) {}
+  /* table values that change for a structure being built: written by the GPU right before the build, after the
+     work recorded earlier has looked up the old ones */
+  void
+  EncodeASTableWrites(const MTLD3D12AccelerationStructureRegistry::VATableWrites &writes) {
+    if (!writes.count || !device_->pso_rt_set_va_slots)
+      return;
+    StartInternalComputePass();
+    static_cast<ComputeEncoderData *>(allocator_->encoder_current)->has_work = true;
+    auto &setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    setpso.type = WMTComputeCommandSetPSO;
+    setpso.pso = device_->pso_rt_set_va_slots;
+    setpso.threadgroup_size = {1, 1, 1};
+    EncodeComputeBuffer(device_->GetRTRegistry().VATableBuffer(), 0, 0);
+    struct {
+      uint64_t key[2];
+      uint64_t val[2];
+      uint32_t count, pad[3];
+    } params{};
+    for (uint32_t i = 0; i < writes.count && i < 2; i++) {
+      params.key[i] = writes.key[i];
+      params.val[i] = writes.val[i];
+    }
+    params.count = writes.count;
+    EncodeComputeBytes(params, 1);
+    auto &d = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    d.type = WMTComputeCommandDispatch;
+    d.size = {1, 1, 1};
+    allocator_->InvalidateCurrentPass();
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+  }
+
   void STDMETHODCALLTYPE BuildRaytracingAccelerationStructure(
       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT count,
       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *infos
@@ -3987,7 +4028,12 @@ public:
         (is_update && desc->SourceAccelerationStructureData)
             ? reg.LookupAS(desc->SourceAccelerationStructureData)
             : nullptr;
+    /* A top level update may point instances at other bottom level structures (D3D12 allows it), which a Metal
+       refit keeps from the build; and a refit only moves the boxes of a tree built for where the instances were.
+       Top level structures are small: build them anew (live.txt rt_tlas_refit 1 for the refit). */
+    bool tlas_refit = LiveConfig::get().value("rt_tlas_refit", 0.0f) != 0.0f;
     bool src_can_refit =
+        (!is_tlas || tlas_refit) &&
         is_update && src_rec && src_rec->mtl_as && src_rec->allow_update && src_rec->is_tlas == is_tlas &&
         (is_tlas ? (src_rec->instance_count == desc->Inputs.NumDescs)
                  : (src_rec->built_geom_count == desc->Inputs.NumDescs));
@@ -4009,12 +4055,14 @@ public:
     uint64_t back_end = dst_alloc ? (back_start + dst_alloc->length()) : 0;
 
     WMT::Buffer sidecar_buf{};
+    MTLD3D12AccelerationStructureRegistry::VATableWrites table_writes{};
     auto dst_rec = reg.GetOrAllocateAS(
         desc->DestAccelerationStructureData, req_as_size, is_tlas,
-        is_tlas ? desc->Inputs.NumDescs : 0u, back_start, back_end, &sidecar_buf
+        is_tlas ? desc->Inputs.NumDescs : 0u, back_start, back_end, &sidecar_buf, &table_writes
     );
     if (!dst_rec || !dst_rec->mtl_as)
       return;
+    EncodeASTableWrites(table_writes);
     dst_rec->allow_update =
         (desc->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0 || src_can_refit;
     dst_rec->built_geom_count = desc->Inputs.NumDescs;
@@ -4196,11 +4244,14 @@ public:
     uint64_t back_end = dst_alloc ? (back_start + dst_alloc->length()) : 0;
 
     WMT::Buffer dst_sidecar{};
+    MTLD3D12AccelerationStructureRegistry::VATableWrites table_writes{};
     auto dst_rec = reg.GetOrAllocateAS(
-        dst, src_rec->size, src_rec->is_tlas, src_rec->instance_count, back_start, back_end, &dst_sidecar
+        dst, src_rec->size, src_rec->is_tlas, src_rec->instance_count, back_start, back_end, &dst_sidecar,
+        &table_writes
     );
     if (!dst_rec || !dst_rec->mtl_as)
       return;
+    EncodeASTableWrites(table_writes);
     dst_rec->allow_update = src_rec->allow_update;
     dst_rec->built_geom_count = src_rec->built_geom_count;
 

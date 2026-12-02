@@ -231,6 +231,7 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       make_cs("cs_prepare_emulated_indirect_draw", pso_prepare_emulated_indirect_draw);
       make_cs("cs_rt_convert_instances", pso_rt_convert_instances);
       make_cs("cs_rt_write_u64", pso_rt_write_u64);
+      make_cs("cs_rt_set_va_slots", pso_rt_set_va_slots);
       make_cs("cs_rt_write_header", pso_rt_write_header);
       make_cs("cs_fg_fix_motion_depth", pso_fg_fix_motion_depth);
       make_cs("cs_fg_fix_motion_color", pso_fg_fix_motion_color);
@@ -1086,7 +1087,12 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
           this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource
       );
       if (FAILED(hr))
-        WARN("CreateCommittedTexture failed hr=", std::hex, uint32_t(hr), std::dec);
+        WARN("CreateCommittedTexture failed hr=", std::hex, uint32_t(hr), std::dec, " dim=", pDesc->Dimension,
+             " format=", pDesc->Format, " size=", pDesc->Width, "x", pDesc->Height, "x", pDesc->DepthOrArraySize,
+             " mips=", pDesc->MipLevels, " samples=", pDesc->SampleDesc.Count, "/", pDesc->SampleDesc.Quality,
+             " layout=", pDesc->Layout, " flags=0x", std::hex, uint32_t(pDesc->Flags), " heapflags=0x",
+             uint32_t(HeapFlags), " state=0x", uint32_t(InitialState), std::dec, " align=", pDesc->Alignment,
+             " heap=", pHeapProps->Type, "/", pHeapProps->CPUPageProperty, "/", pHeapProps->MemoryPoolPreference);
       return hr;
     case D3D12_RESOURCE_DIMENSION_BUFFER:
       hr = CreateCommittedBuffer(
