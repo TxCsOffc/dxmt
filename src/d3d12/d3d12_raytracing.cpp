@@ -258,7 +258,7 @@ MTLD3D12AccelerationStructureRegistry::GetOrAllocateAS(
 
   /* this runs while a command list is recorded; lists recorded before it, which may use the old allocation, can
      reach the GPU a frame or two later, and a frame takes many command buffers: leave it resident well past that */
-  uint64_t retire_at = (device_ ? device_->GetSubmittedCmdBufSeq() : 0) + 512;
+  uint64_t retire_at = (device_ ? device_->GetSubmittedCmdBufSeq() : 0) + 4096;
   /* A key already in the table may be looked up by recorded work that has not run yet: its new value is written
      by the GPU at the build (out_table_writes). Without a caller to do that, it is written here as before. */
   auto set_value = [&](uint64_t key, uint64_t val, bool key_known) {

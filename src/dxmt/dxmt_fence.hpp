@@ -23,6 +23,7 @@
 #include "thread.hpp"
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 
 namespace dxmt {
@@ -33,9 +34,13 @@ public:
   void decRef();
 
   /* D3D12 lets a fence value go down (games use a fence as a 0/1 flag). A Metal shared event only
-   * counts up, so the game's values live in "epochs": metal = base_ + value. Going down starts a new
+   * counts up, so the game's values live in "epochs": metal = base + value. Going down starts a new
    * epoch above everything signaled so far; the event itself is never replaced, so GPU waits and
-   * SetEventOnCompletion listeners registered earlier are not orphaned. */
+   * SetEventOnCompletion listeners registered earlier are not orphaned.
+   *
+   * What "down" means follows the order in which the game makes its calls. Queues encode on threads of
+   * their own, in any order between them, so a queue operation is translated when the game calls
+   * Signal or Wait (prepareSignal, toMetal) and only the resulting metal value is encoded later. */
   WMT::SharedEvent
   sharedEvent() const {
     std::lock_guard<dxmt::mutex> lock(mutex_);
@@ -46,35 +51,50 @@ public:
   uint64_t
   toMetal(uint64_t value) const {
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    return base_ + value;
+    return epochs_.back().base + value;
   }
 
   uint64_t
   completedValue() {
     std::lock_guard<dxmt::mutex> lock(mutex_);
     uint64_t m = event_.signaledValue();
-    if (m >= base_)
-      return m - base_;
-    /* the signal that opened this epoch has not executed yet: report the previous epoch */
-    return m >= prev_base_ ? m - prev_base_ : 0;
+    /* epochs whose first signal has executed supersede the ones before them */
+    while (epochs_.size() > 1 && epochs_[1].start <= m)
+      epochs_.pop_front();
+    return m - epochs_.front().base;
+  }
+
+  /* the game signals this value now: the metal value to signal, or 0 if the fence already has it */
+  uint64_t
+  prepareSignal(uint64_t value) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return prepareSignalLocked(value);
   }
 
   void
   signal(uint64_t value) {
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (value == last_signaled_ && metal_signaled_)
-      return;
-    uint64_t m = advance(value);
-    event_.signalValue(m);
+    if (uint64_t m = prepareSignalLocked(value))
+      event_.signalValue(m);
   };
 
+  /* from the CPU, for a queue: another queue may have signaled a higher value already, and the event must not go
+   * back */
   void
-  signal(WMT::CommandBuffer cmdbuf, uint64_t value) {
+  signalMetal(uint64_t m) {
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (value == last_signaled_ && metal_signaled_)
-      return;
-    uint64_t m = advance(value);
-    cmdbuf.encodeSignalEvent(event_, m);
+    if (event_.signaledValue() < m)
+      event_.signalValue(m);
+  }
+
+  void
+  signalMetal(WMT::CommandBuffer cmdbuf, uint64_t m) {
+    cmdbuf.encodeSignalEvent(sharedEvent(), m);
+  }
+
+  void
+  waitMetal(WMT::CommandBuffer cmdbuf, uint64_t m) {
+    cmdbuf.encodeWaitForEvent(sharedEvent(), m);
   }
 
   void
@@ -84,15 +104,9 @@ public:
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
       ev = event_;
-      m = base_ + value;
+      m = epochs_.back().base + value;
     }
     ev.waitUntilSignaledValue(m, timeout);
-  }
-
-  void
-  wait(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    cmdbuf.encodeWaitForEvent(event_, base_ + value);
   }
 
   void reset();
@@ -102,21 +116,27 @@ public:
 private:
   WMT::Device device_;
   WMT::Reference<WMT::SharedEvent> event_;
+  struct Epoch {
+    uint64_t start; /* metal value of its first signal */
+    uint64_t base;  /* metal = base + value */
+  };
+  std::deque<Epoch> epochs_{{0, 0}};
   uint64_t last_signaled_ = 0;  /* game value of the last signal */
   uint64_t metal_signaled_ = 0; /* highest metal value requested so far */
-  uint64_t base_ = 0;
-  uint64_t prev_base_ = 0;
 
   /* caller holds mutex_ */
   uint64_t
-  advance(uint64_t value) {
-    if (base_ + value <= metal_signaled_ && metal_signaled_) {
-      prev_base_ = base_;
-      base_ = metal_signaled_ + 1 - value;
+  prepareSignalLocked(uint64_t value) {
+    if (value == last_signaled_)
+      return 0;
+    if (epochs_.back().base + value <= metal_signaled_) {
+      static std::atomic<uint32_t> count = 0;
+      if (uint32_t n = ++count; n <= 16 || !(n & (n - 1)))
+        WARN("Fence ", this, " goes down from ", last_signaled_, " to ", value, " (", n, " so far)");
+      epochs_.push_back({metal_signaled_ + 1, metal_signaled_ + 1 - value});
     }
     last_signaled_ = value;
-    metal_signaled_ = base_ + value;
-    return metal_signaled_;
+    return metal_signaled_ = epochs_.back().base + value;
   }
   mutable dxmt::mutex mutex_;
   std::atomic<uint32_t> refcount_ = {0u};

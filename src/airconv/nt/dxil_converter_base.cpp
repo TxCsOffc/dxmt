@@ -2982,7 +2982,7 @@ Converter::EmitUnary(const CallInst &Call, uint32_t OpId) {
     FPUnOp = AIRBuilder::sin;
     break;
   case kOpTan:
-    FPUnOp = AIRBuilder::sin;
+    FPUnOp = AIRBuilder::tan;
     break;
   case kOpAcos:
     FPUnOp = AIRBuilder::acos;

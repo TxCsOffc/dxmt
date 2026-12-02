@@ -29,6 +29,7 @@
 #include "log/log.hpp"
 #include "config/config.hpp"
 #include "thread.hpp"
+#include <set>
 #include <cstring>
 #include <map>
 #include <unordered_map>
@@ -118,6 +119,8 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   std::atomic<uint32_t> residency_removes_pending_{0};
   std::atomic<uint64_t> submitted_cmdbuf_seq_{0};
   std::atomic<uint64_t> completed_cmdbuf_seq_{0};
+  dxmt::mutex cmdbuf_seq_lock_;
+  std::set<uint64_t> running_cmdbuf_seqs_;
   std::map<uint64_t, BufferAllocation *> interval_map_;
 
   InternalCommandLibrary command_library;
@@ -2312,14 +2315,24 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
     dbgstats::residency_commits++;
   }
 
-  void RecordSubmittedCmdBufSeq(uint64_t seq) final {
+  uint64_t BeginCmdBufSeq() final {
+    std::lock_guard<dxmt::mutex> lock(cmdbuf_seq_lock_);
+    uint64_t seq = submitted_cmdbuf_seq_.load(std::memory_order_relaxed) + 1;
+    running_cmdbuf_seqs_.insert(running_cmdbuf_seqs_.end(), seq);
     submitted_cmdbuf_seq_.store(seq, std::memory_order_release);
+    return seq;
   }
   uint64_t GetSubmittedCmdBufSeq() const final {
     return submitted_cmdbuf_seq_.load(std::memory_order_acquire);
   }
-  void RecordCompletedCmdBufSeq(uint64_t seq) final {
-    completed_cmdbuf_seq_.store(seq, std::memory_order_release);
+  void EndCmdBufSeq(uint64_t seq) final {
+    std::lock_guard<dxmt::mutex> lock(cmdbuf_seq_lock_);
+    running_cmdbuf_seqs_.erase(seq);
+    completed_cmdbuf_seq_.store(
+        running_cmdbuf_seqs_.empty() ? submitted_cmdbuf_seq_.load(std::memory_order_relaxed)
+                                     : *running_cmdbuf_seqs_.begin() - 1,
+        std::memory_order_release
+    );
   }
   uint64_t GetCompletedCmdBufSeq() const final {
     return completed_cmdbuf_seq_.load(std::memory_order_acquire);

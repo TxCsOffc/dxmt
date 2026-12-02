@@ -3063,15 +3063,27 @@ public:
     if (pRegion && (pRegion->NumRects || pRegion->FirstSubresource ||
                     pRegion->NumSubresources < UINT(desc.MipLevels) * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize)))
       return;
-    discarded_.insert(res->texture.ptr());
+    /* what is recorded from here on goes into passes of its own, so that TakeDiscarded can tell it apart */
+    FlushPendingQueries(true);
+    allocator_->InvalidateCurrentPass();
+    discarded_[res->texture.ptr()] = allocator_->ClosedPassCount();
   };
 
   bool
   TakeDiscarded(Texture *texture) {
-    return !discarded_.empty() && discarded_.erase(texture) > 0;
+    if (discarded_.empty())
+      return false;
+    auto it = discarded_.find(texture);
+    if (it == discarded_.end())
+      return false;
+    /* a pass recorded since then (a clear, a copy, a dispatch) may have written the contents that this one loads */
+    bool discarded = it->second == allocator_->ClosedPassCount();
+    discarded_.erase(it);
+    return discarded;
   }
 
-  std::unordered_set<Texture *> discarded_;
+  /* with the number of passes recorded by then */
+  std::unordered_map<Texture *, size_t> discarded_;
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {

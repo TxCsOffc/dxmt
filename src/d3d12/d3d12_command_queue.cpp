@@ -70,10 +70,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   };
   struct CpuFenceSignal {
     Rc<Fence> fence;
-    uint64_t value;
+    uint64_t metal_value;
   };
   struct InflightCommandBuffer {
     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+    uint64_t device_seq = 0; /* its number among the command buffers of all queues */
     HANDLE semaphore{};
     uint64_t cpu_signal_value = 0; // signal timestamp_event_ from the CPU once completed
     PresentStatistics *present_stats = nullptr;
@@ -190,16 +191,17 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
       completed_cmdbuf_seq_.store(internal_seq, std::memory_order_release);
       completed_cmdbuf_seq_.notify_all();
-      device_->RecordCompletedCmdBufSeq(internal_seq);
+      if (inflight.device_seq)
+        device_->EndCmdBufSeq(inflight.device_seq);
       if (device_->GetRTRegistry().HasAnyAS())
-        device_->GetRTRegistry().DrainRetired(internal_seq);
+        device_->GetRTRegistry().DrainRetired(device_->GetCompletedCmdBufSeq());
       for (auto &r : inflight.cpu_resolves) {
         /* one sample per resolve: ranged resolves drop samples on M-series */
         for (uint32_t i = 0; i < r.count; i++)
           r.samples.resolveCounterRange(r.start + i, 1, r.dst + uint64_t(i) * r.dst_stride, sizeof(uint64_t));
       }
       for (auto &f : inflight.cpu_fence_signals)
-        f.fence->signal(f.value);
+        f.fence->signalMetal(f.metal_value);
       if (inflight.cpu_signal_value)
         timestamp_event_.signalValue(inflight.cpu_signal_value);
 
@@ -259,7 +261,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     void
     Commit() {
       queue->device_->CommitResidencyIfDirty(false);
-      queue->device_->RecordSubmittedCmdBufSeq(seq);
+      inflight->device_seq = queue->device_->BeginCmdBufSeq();
       inflight->cmdbuf.commit();
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
@@ -1231,25 +1233,31 @@ public:
   Signal(ID3D12Fence *pFence, UINT64 Value) {
     if (device_->DeviceRemovedReason() != S_OK)
       return DXGI_ERROR_DEVICE_REMOVED;
-    Submit([this, fence = static_cast<MTLD3D12Fence *>(pFence)->fence, Value]() {
+    /* translated now, in the order of the game's calls; the queues encode in any order (see Fence) */
+    auto &fence_now = static_cast<MTLD3D12Fence *>(pFence)->fence;
+    uint64_t metal_value = fence_now->prepareSignal(Value);
+    if (!metal_value)
+      return S_OK;
+    Submit([this, fence = fence_now, metal_value]() {
       auto scope = StartCommitting();
       auto &cmdbuf = scope.inflight->cmdbuf;
       if (cpu_resolve_seq_.load(std::memory_order_acquire) > completed_cmdbuf_seq_.load(std::memory_order_acquire)) {
         /* timestamps resolved on the CPU for earlier work are written by the completion thread, which handles
          * command buffers in order: signal from there, after them */
-        scope.inflight->cpu_fence_signals.push_back({fence, Value});
+        scope.inflight->cpu_fence_signals.push_back({fence, metal_value});
         return;
       }
-      fence->signal(cmdbuf, Value);
+      fence->signalMetal(cmdbuf, metal_value);
     });
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   Wait(ID3D12Fence *pFence, UINT64 Value) {
-    Submit([this, fence = static_cast<MTLD3D12Fence *>(pFence)->fence, Value]() {
+    auto &fence_now = static_cast<MTLD3D12Fence *>(pFence)->fence;
+    Submit([this, fence = fence_now, metal_value = fence_now->toMetal(Value)]() {
       auto scope = StartCommitting();
-      fence->wait(scope.inflight->cmdbuf, Value);
+      fence->waitMetal(scope.inflight->cmdbuf, metal_value);
     });
     return S_OK;
   };

@@ -178,6 +178,12 @@ public:
     encoder_count_++;
   }
 
+  /* passes recorded and closed in the current list, without the open one */
+  size_t
+  ClosedPassCount() const {
+    return encoder_count_;
+  }
+
   HRESULT
   StartRecord(EncoderData **pStartEncoder) {
     if (encoder_last)
@@ -288,6 +294,9 @@ public:
     std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
     auto aligned = gpu_heap_offset_ + adjustment;
     gpu_heap_offset_ = aligned + Length;
+    if (gpu_heap_offset_ > kGPUHeapSize) {
+      ERR_ONCE("Command allocator is out of GPU argument memory: the arguments that follow are corrupt");
+    }
     assert(gpu_heap_offset_ < kGPUHeapSize);
     return {ptr_add(gpu_heap_, aligned), aligned};
   }

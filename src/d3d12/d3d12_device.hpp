@@ -325,9 +325,11 @@ public:
 
   virtual void CommitResidencyIfDirty(bool force_removes = false) = 0;
 
-  virtual void RecordSubmittedCmdBufSeq(uint64_t seq) = 0;
+  /* Command buffers of all queues share one numbering. GetCompletedCmdBufSeq: every command buffer up to and
+     including this number has completed, on whichever queue. */
+  virtual uint64_t BeginCmdBufSeq() = 0;
   virtual uint64_t GetSubmittedCmdBufSeq() const = 0;
-  virtual void RecordCompletedCmdBufSeq(uint64_t seq) = 0;
+  virtual void EndCmdBufSeq(uint64_t seq) = 0;
   virtual uint64_t GetCompletedCmdBufSeq() const = 0;
 
   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
