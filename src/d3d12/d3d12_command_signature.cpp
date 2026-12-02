@@ -17,6 +17,7 @@
  */
 
 #include "com/com_pointer.hpp"
+#include "d3d12_command_allocator.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 
@@ -106,6 +107,29 @@ struct dxmt_vertex_buffer {
   uint length;
 };
 
+struct dxmt_dynamic_ib_arguments {
+  uint vertex_per_instance;
+  uint instance_count;
+  uint start_vertex;
+  uint base_vertex;
+  uint start_instance;
+  uint index_format;
+  device void * index_buffer;
+};
+
+/* a geometry or tessellation draw is a mesh dispatch: how many object threadgroups it takes */
+static packed_uint3 mesh_draw_size(bool is_geometry, uint arg1, uint arg2, uint vertex_count, uint instance_count) {
+  uint groups;
+  if (is_geometry) {
+    groups = vertex_count ? (vertex_count - 1) / arg2 + 1 : 0;
+  } else {
+    uint patches = vertex_count / arg1;
+    uint patch_per_group = 32 / arg2;
+    groups = patches ? (patches - 1) / patch_per_group + 1 : 0;
+  }
+  return groups && instance_count ? packed_uint3(groups, instance_count, 1) : packed_uint3(0);
+}
+
 struct dxmt_render_command_data {
   command_buffer cmd_buf;
   ulong max_count;
@@ -121,7 +145,11 @@ struct dxmt_render_command_data {
   uint vertex_argbuf_stride;
   device const ulong * predication_buffer;
   uint predication_op;
-  uint predication_pad;
+  uint flags;
+  device dxmt_dynamic_ib_arguments * dyn_ib_args;
+  device packed_uint3 * mesh_draw_args;
+  uint mesh_arg1;
+  uint mesh_arg2;
 };
 
 )";
@@ -244,15 +272,8 @@ public:
                 "(i * command_data.rootsig_qwords_stride);\n";
     } else {
 
-    if (is_compute)
-      source
-          << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, constant dxmt_compute_command_data";
-    else
-      source << "[[vertex]] void resolve_indirect_commands(constant dxmt_render_command_data";
-    source << " &command_data [[buffer(30)]]) {\n";
-
-    if (is_compute)
-      source << "if (x !=0 ) return;\n";
+    source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint i, constant dxmt_"
+           << (is_compute ? "compute" : "render") << "_command_data &command_data [[buffer(30)]]) {\n";
 
     source << "uint count = command_data.max_count_buffer ? "
               "command_data.max_count_buffer[0] : command_data.max_count;\n";
@@ -263,17 +284,20 @@ public:
               "    count = 0u;\n"
               "  }\n"
               "}\n";
-    source << "for (uint i = 0; i < command_data.max_count; i++) {\n";
     source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
               "command_data.argument_buffer + i * "
            << pDesc->ByteStride << ")[0];\n";
     if (is_compute) {
       source << "compute_command cmd(command_data.cmd_buf, i);\n";
+      source << "cmd.reset();\n";
     } else {
+      source << "bool is_geometry = command_data.flags & " << kIndirectRenderCommandFlagIsGeometry << ";\n";
+      source << "bool is_mesh_emulated = command_data.flags & "
+             << (kIndirectRenderCommandFlagIsGeometry | kIndirectRenderCommandFlagIsTessellation) << ";\n";
       source << "render_command cmd(command_data.cmd_buf, i);\n";
+      source << "if (is_mesh_emulated) command_data.mesh_draw_args[i] = packed_uint3(0); else cmd.reset();\n";
     }
-    source << "cmd.reset();\n";
-    source << "if (i >= count) continue;\n";
+    source << "if (i >= count) return;\n";
     source << "device ulong * rootsig_qwords = command_data.rootsig_qwords + "
               "(i * command_data.rootsig_qwords_stride);\n";
     if (!is_compute)
@@ -283,12 +307,14 @@ public:
 
     if (UpdateRootArguments || UpdateVertexBuffers || UpdateIndexBuffer) {
       if (!is_compute) {
+        source << "if (!is_mesh_emulated) {\n";
         source << "cmd.set_vertex_buffer(vertex_buffer," << SM50_BINDING_INDEX_VERTEX_BUFFER << ");\n";
         source << "cmd.set_vertex_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
         source << "cmd.set_vertex_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
         source << "cmd.set_fragment_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
         source << "cmd.set_fragment_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS
                << ");\n";
+        source << "}\n";
       } else {
         source << "cmd.set_kernel_buffer(rootsig_qwords, " << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
         source << "cmd.set_kernel_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
@@ -301,6 +327,12 @@ public:
       auto &arg = pDesc->pArgumentDescs[i];
       switch (arg.Type) {
       case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: {
+        source << "if (is_mesh_emulated) {\n"
+                  "command_data.dyn_ib_args[i] = {arg.draw.vertex_count_per_instance, arg.draw.instance_count, "
+                  "arg.draw.start_vertex_location, 0, arg.draw.start_instance_location, 0, nullptr};\n"
+                  "command_data.mesh_draw_args[i] = mesh_draw_size(is_geometry, command_data.mesh_arg1, "
+                  "command_data.mesh_arg2, arg.draw.vertex_count_per_instance, arg.draw.instance_count);\n"
+                  "} else\n";
         source << "cmd.draw_primitives((primitive_type)command_data.primitive_type, "
                   "arg.draw.start_vertex_location, "
                   "arg.draw.vertex_count_per_instance, arg.draw.instance_count, "
@@ -312,6 +344,15 @@ public:
           source << "bool ib32bit = command_data.index_buffer_format == 42;\n";
           source << "device void* ib = command_data.index_buffer;\n";
         }
+        source << "if (is_mesh_emulated) {\n"
+                  "command_data.dyn_ib_args[i] = {arg.draw_indexed.index_count_per_instance, "
+                  "arg.draw_indexed.instance_count, arg.draw_indexed.start_index_location, "
+                  "uint(arg.draw_indexed.base_vertex_location), arg.draw_indexed.start_instance_location, "
+                  "ib32bit ? 42u : 57u, ib};\n"
+                  "command_data.mesh_draw_args[i] = mesh_draw_size(is_geometry, command_data.mesh_arg1, "
+                  "command_data.mesh_arg2, arg.draw_indexed.index_count_per_instance, "
+                  "arg.draw_indexed.instance_count);\n"
+                  "} else ";
         source << "if (ib32bit) {\n";
         source << "cmd.draw_indexed_primitives((primitive_type)command_data.primitive_type, "
                   "arg.draw_indexed.index_count_per_instance, "
@@ -419,8 +460,9 @@ public:
                 "tg[1] = empty ? 0 : (arg.rays.height + command_data.group_y - 1) / command_data.group_y;\n"
                 "tg[2] = empty ? 0 : arg.rays.depth;\n";
     }
-    source << "}\n"
-              "};\n";
+    if (is_rays)
+      source << "}\n";
+    source << "}\n";
 
     WMT::Reference<WMT::Error> err;
     auto lib = device_->GetMTLDevice().newLibraryWithSource(source.view(), err);
@@ -437,15 +479,7 @@ public:
       return E_FAIL;
     }
 
-    if (is_compute) {
-      compute_resolver = device_->GetMTLDevice().newComputePipelineState(function, err);
-    } else {
-      WMTRenderPipelineInfo info;
-      WMT::InitializeRenderPipelineInfo(info);
-      info.rasterization_enabled = false;
-      info.vertex_function = function;
-      render_resolver = device_->GetMTLDevice().newRenderPipelineState(info, err);
-    }
+    compute_resolver = device_->GetMTLDevice().newComputePipelineState(function, err);
 
     if (err) {
       ERR("Failed to compile command signature resolve pso: ", err.description().getUTF8String());

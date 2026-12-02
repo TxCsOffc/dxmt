@@ -51,6 +51,19 @@ the others from synthetic test programs that are not part of this repository.
 - **Frame generation:** a second interpolator after MetalFX. A small improvement on captured frames
   (28.06 -> 28.32 dB against held-out frames); thin doubled edges remain.
 
+## Later work (2026-12-02)
+
+- **Merged upstream main (f0f9000).** Upstream's airconv fixes and its ExecuteIndirect prepass are in: indirect command
+  buffers are filled by a compute pass before the render pass instead of by a vertex function inside it. Indirect draws
+  with geometry or tessellation pipelines now update root arguments and buffers per command. Where both sides had
+  implemented the same thing, the fork keeps its own: occlusion queries and predication, `ID3D12Device5` and later,
+  command list events.
+- **Acceleration structures that outgrow their allocation** are switched to the new allocation in GPU order. Before,
+  work recorded earlier but not yet executed could trace the new, unbuilt structure.
+- **NVAPI:** driver settings (DRS) are a real in-process store, which Streamline reads for DLSS-G;
+  `NvAPI_InitializeEx` and the call reporting functions exist; flip metering reports not supported.
+- The ring allocator for copies reuses oversized blocks instead of allocating them again every time.
+
 ## Switches (environment variables)
 
 | variable | effect |
@@ -69,6 +82,7 @@ Live settings are read from `C:\highball\live.txt`, one `name value` per line:
 |---|---|---|
 | `async_submit` | 1 | encode on the submission thread (also `DXMT_ASYNC_SUBMIT=0`) |
 | `commit_ms` | 0.05 | commit encoded work this often while encoding; 0 = only at the end |
+| `rt_tlas_refit` | 0 | refit top level acceleration structures on an update instead of rebuilding them |
 | `rt_optimize` | 1 | leave out any hit shaders without effect, share identical hit shaders (read when the pipeline is created) |
 | `fg_mode` | 1 | 0 = MetalFX frame interpolation alone |
 | `fg_fix` | 4 | disocclusion fix of the frame generation |
@@ -88,6 +102,8 @@ Then build as upstream DXMT (meson, cross file for arm64ec).
 
 ## Known issues
 
+- Forza Horizon 6: ray traced reflections and indirect light still flicker in places (seen on polished floors). Under
+  investigation.
 - Frame generation shows artifacts when the base frame rate is low (e.g. 4K with DLSS Balanced): MetalFX struggles
   with very large motion between frames. It looks much cleaner at about 40+ rendered frames per second.
 - Experimental: tested mostly with one game.

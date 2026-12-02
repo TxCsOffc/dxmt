@@ -1592,6 +1592,10 @@ Converter::operator()(const InstStoreUAVTyped &store) {
 
   auto Value = LoadOperand(store.src, kMaskAll);
 
+  llvm::Value *OOBAddress = Address;
+  if (OOB)
+    OOBAddress = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+
   if (Tex->Logical == Texture::texture_buffer && Tex->FallbackPointer && Tex->FallbackFormat) {
     auto &Ctx = air.getContext();
     auto *Fn = ir.GetInsertBlock()->getParent();
@@ -1602,7 +1606,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
     ir.CreateCondBr(ir.CreateICmpNE(Tex->FallbackFormat, ir.getInt64(0)), SparseChkBB, FastBB);
 
     ir.SetInsertPoint(FastBB);
-    air.CreateWrite(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
+    air.CreateWrite(Tex->Texture, Tex->Handle, OOBAddress, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
     ir.CreateBr(MergeBB);
 
     ir.SetInsertPoint(SparseChkBB);
@@ -1641,7 +1645,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
     return;
   }
 
-  air.CreateWrite(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
+  air.CreateWrite(Tex->Texture, Tex->Handle, OOBAddress, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
 }
 
 llvm::Value *

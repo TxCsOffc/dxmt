@@ -567,13 +567,10 @@ struct DXMTClearUintMetadata {
 [[kernel]] void cs_clear_texture3d_float(
     texture3d<float, access::write> tex [[texture(0)]],
     constant DXMTClearFloatMetadata& meta [[buffer(1)]],
-    uint2 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
-  auto depth = tex.get_depth();
-  for (uint i = 0; i < depth; i++) {
-    uint2 final_pos = meta.offset + pos;
-    tex.write(meta.value, uint3(final_pos.x, final_pos.y, i));
-  }
+  uint2 final_pos = meta.offset + pos.xy;
+  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
 }
 
 [[kernel]] void cs_clear_texture2d_uint(
@@ -595,13 +592,10 @@ struct DXMTClearUintMetadata {
 [[kernel]] void cs_clear_texture3d_uint(
     texture3d<uint, access::write> tex [[texture(0)]],
     constant DXMTClearUintMetadata& meta [[buffer(1)]],
-    uint2 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
-  auto depth = tex.get_depth();
-  for (uint i = 0; i < depth; i++) {
-    uint2 final_pos = meta.offset + pos;
-    tex.write(meta.value, uint3(final_pos.x, final_pos.y, i));
-  }
+  uint2 final_pos = meta.offset + pos.xy;
+  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
 }
 
 [[kernel]] void cs_clear_tbuffer_float(
@@ -896,70 +890,6 @@ struct DXMTResolveMSAARegionParams {
       acc = max(acc, src.read(sc, s));
   }
   dst.write(float4(acc, acc, acc, acc), uint2(p.dst_x + gid.x, p.dst_y + gid.y));
-}
-
-struct DXMTPrepareEmulatedIndirectParams {
-  ulong index_buf_va;
-  uint cmd_index;
-  uint is_indexed;
-  uint divisor;
-  uint is_tess;
-  uint index_fmt;
-  uint max_count;
-  uint has_count_buf;
-  uint has_pred_buf;
-  uint pred_op;
-};
-
-struct DXMTDynIBArgs {
-  uint vertex_or_idx_count;
-  uint instance_count;
-  uint start_vertex_or_idx;
-  int base_vertex;
-  uint start_instance;
-  uint index_format;
-  ulong index_buffer;
-};
-
-[[kernel]] void cs_prepare_emulated_indirect_draw(
-    device const uint *in_args [[buffer(0)]],
-    device const uint *count_buf [[buffer(1)]],
-    device const ulong *pred_buf [[buffer(2)]],
-    device DXMTDynIBArgs *out_dyn_args [[buffer(3)]],
-    device uint *out_mesh_tg [[buffer(4)]],
-    constant DXMTPrepareEmulatedIndirectParams &p [[buffer(5)]]
-) {
-  uint actual_count = p.has_count_buf ? min(count_buf[0], p.max_count) : p.max_count;
-  bool skip = (p.cmd_index >= actual_count);
-  if (!skip && p.has_pred_buf) {
-    ulong pv = pred_buf[0];
-    skip = (p.pred_op == 0u) ? (pv == 0ul) : (pv != 0ul);
-  }
-  uint v_count = in_args[0];
-  uint inst_count = in_args[1];
-  uint start_loc = in_args[2];
-  int base_v = p.is_indexed ? int(in_args[3]) : 0;
-  uint start_inst = p.is_indexed ? in_args[4] : in_args[3];
-
-  out_dyn_args[0].vertex_or_idx_count = v_count;
-  out_dyn_args[0].instance_count = inst_count;
-  out_dyn_args[0].start_vertex_or_idx = start_loc;
-  out_dyn_args[0].base_vertex = base_v;
-  out_dyn_args[0].start_instance = start_inst;
-  out_dyn_args[0].index_format = p.index_fmt;
-  out_dyn_args[0].index_buffer = p.index_buf_va;
-
-  if (skip || v_count == 0u || inst_count == 0u) {
-    out_mesh_tg[0] = 0u;
-    out_mesh_tg[1] = 0u;
-    out_mesh_tg[2] = 0u;
-  } else {
-    uint div = max(p.divisor, 1u);
-    uint gx = p.is_tess ? (((v_count / div) > 0u) ? (v_count / div) : 1u) : (((v_count - 1u) / div) + 1u);
-    out_mesh_tg[0] = gx;
-    out_mesh_tg[1] = inst_count;
-    out_mesh_tg[2] = 1u;
-  }
 }
 
 struct DXMTRTConvertInstancesParams {

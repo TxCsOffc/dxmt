@@ -152,7 +152,6 @@ public:
   UINT ByteStride = 0;
   UINT NumArgumentDescs = 0;
 
-  WMT::Reference<WMT::RenderPipelineState> render_resolver;
   WMT::Reference<WMT::ComputePipelineState> compute_resolver;
 
   virtual void AddRefPrivate() = 0;
@@ -362,7 +361,6 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_float;
   WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_uint;
   WMT::Reference<WMT::ComputePipelineState> pso_resolve_msaa_depth;
-  WMT::Reference<WMT::ComputePipelineState> pso_prepare_emulated_indirect_draw;
   WMT::Reference<WMT::ComputePipelineState> pso_rt_convert_instances;
   WMT::Reference<WMT::ComputePipelineState> pso_rt_set_va_slots;
   WMT::Reference<WMT::ComputePipelineState> pso_rt_write_u64;

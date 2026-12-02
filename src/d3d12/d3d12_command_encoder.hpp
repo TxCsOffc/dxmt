@@ -97,6 +97,7 @@ struct RenderEncoderStencilAttachmentData {
   uint8_t clear_stencil;
 };
 
+/* no constructor: AllocatePass value initializes the pass data, which zeroes the members without an initializer */
 struct RenderEncoderData : EncoderData {
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
@@ -110,6 +111,9 @@ struct RenderEncoderData : EncoderData {
   uint8_t dsv_planar_flags;
   uint8_t dsv_readonly_flags;
   uint8_t render_target_count;
+  /* compute commands encoded right before the pass: they fill the indirect command buffers it executes */
+  wmtcmd_compute_nop cmd_prepass_head;
+  wmtcmd_base *cmd_prepass_tail;
   bool use_visibility_result = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;

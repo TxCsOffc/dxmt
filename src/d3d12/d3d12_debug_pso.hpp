@@ -58,8 +58,8 @@ public:
     return false;
   }
 
-  /* "!icbbarrier", "!novariants", "!noindirect" lines toggle experiments at runtime */
-  enum Flag : uint32_t { kIcbBarrier = 1, kNoVariants = 2, kNoNativeIndirect = 4 };
+  /* "!novariants", "!noindirect" lines toggle experiments at runtime */
+  enum Flag : uint32_t { kNoVariants = 2, kNoNativeIndirect = 4 };
   bool
   flag(Flag f) const {
     return enabled() && (flags_.load(std::memory_order_relaxed) & f);
@@ -115,9 +115,7 @@ private:
       while (fgets(line, sizeof(line), f)) {
         unsigned a = 0, b = 0;
         if (line[0] == '!') {
-          if (!strncmp(line + 1, "icbbarrier", 10))
-            new_flags |= kIcbBarrier;
-          else if (!strncmp(line + 1, "novariants", 10))
+          if (!strncmp(line + 1, "novariants", 10))
             new_flags |= kNoVariants;
           else if (!strncmp(line + 1, "noindirect", 10))
             new_flags |= kNoNativeIndirect;

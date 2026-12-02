@@ -912,6 +912,9 @@ public:
       render->cmd_head.type = WMTRenderCommandNop;
       render->cmd_head.next.set(0);
       render->cmd_tail = (wmtcmd_base *)&render->cmd_head;
+      render->cmd_prepass_head.type = WMTComputeCommandNop;
+      render->cmd_prepass_head.next.set(nullptr);
+      render->cmd_prepass_tail = (wmtcmd_base *)&render->cmd_prepass_head;
       render->dsv_planar_flags = 0;
       render->dsv_readonly_flags = 0;
       render->render_target_count = num_rtvs;
@@ -3413,6 +3416,97 @@ public:
     return res->GetGPUVirtualAddress() + offset;
   }
 
+  /* Geometry and tessellation pipelines run as mesh pipelines: the resolver writes the draw arguments, the root
+   * arguments and the vertex buffers of every command, and each command is an indirect mesh dispatch. */
+  void
+  ExecuteIndirectMesh(MTLD3D12CommandSignature *sig, UINT MaxCommandCount, uint64_t ArgBufferAddress,
+                      uint64_t CountBufferAddress, uint32_t cp_count) {
+    DrawProbe probe(this, "IndirectMesh", MaxCommandCount, 0, 0, 0);
+    const bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
+    DrawCallStatus status = PreDraw(encode_binding);
+    if (status == DrawCallStatus::Invalid)
+      return;
+    static_cast<RenderEncoderData *>(allocator_->encoder_current)->has_work = true;
+    if (active_occlusion_.active && active_occlusion_.in_render_pass)
+      active_occlusion_.has_draw = true;
+    if (active_stats_.active && active_stats_.vis_in_render_pass)
+      active_stats_.has_draw = true;
+
+    const auto heap_va = allocator_->gpu_heap_buffer_address_;
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount);
+    cmd->max_count_buffer = CountBufferAddress;
+    cmd->argument_buffer = ArgBufferAddress;
+    cmd->index_buffer = index_buffer_address;
+    cmd->index_buffer_format = index_type == WMTIndexTypeUInt32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    cmd->predication_buffer = predication_active_ ? predication_gpu_addr_ : 0;
+    cmd->predication_op = (uint32_t)predication_op_;
+    WMTSize object_size, mesh_size;
+    if (status == DrawCallStatus::Tessellation) {
+      const uint32_t threads_per_patch = std::max<uint32_t>(pso_graphics_->tess_threads_per_patch, 1u);
+      cmd->control_point_count = cp_count;
+      cmd->threads_per_patch = threads_per_patch;
+      object_size = {threads_per_patch, 32u / threads_per_patch, 1};
+      mesh_size = {32, 1, 1};
+    } else {
+      std::tie(cmd->vertex_per_warp, cmd->vertex_increment_per_warp) = get_gs_vertex_count(topology_);
+      object_size = {cmd->vertex_per_warp, 1, 1};
+      mesh_size = {1, 1, 1};
+    }
+
+    const auto ib_args_offset =
+        std::get<1>(allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32));
+    const auto draw_args_offset =
+        std::get<1>(allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32));
+    cmd->dyn_ib_args = heap_va + ib_args_offset;
+    cmd->mesh_draw_args = heap_va + draw_args_offset;
+
+    auto set_buffer = [&](WMTRenderCommandType type, uint64_t offset, uint32_t index) {
+      auto &c = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      c.type = type;
+      c.buffer = allocator_->gpu_heap_buffer_;
+      c.offset = offset;
+      c.index = index;
+    };
+
+    uint64_t rootargs_offset = 0, vb_offset = 0;
+    uint32_t vb_stride = 0;
+    if (encode_binding) {
+      if (!rootsig_graphics_)
+        return;
+      rootargs_offset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
+      cmd->rootsig_qwords = heap_va + rootargs_offset;
+      cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
+      std::tie(vb_offset, vb_stride) = PopulateVertexBufferTable(MaxCommandCount);
+      cmd->vertex_buffer = heap_va + vb_offset;
+      cmd->vertex_argbuf_stride = vb_stride;
+      auto samplers_offset = EncodeStaticSamplers(rootsig_graphics_.ptr());
+      set_buffer(WMTRenderCommandSetFragmentBuffer, samplers_offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      set_buffer(WMTRenderCommandSetObjectBuffer, samplers_offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      set_buffer(WMTRenderCommandSetMeshBuffer, samplers_offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+    }
+
+    for (UINT i = 0; i < MaxCommandCount; i++) {
+      if (encode_binding) {
+        auto rootargs = rootargs_offset + i * sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
+        set_buffer(WMTRenderCommandSetFragmentBuffer, rootargs, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+        set_buffer(WMTRenderCommandSetObjectBuffer, rootargs, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+        set_buffer(WMTRenderCommandSetMeshBuffer, rootargs, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+        if (vb_stride)
+          set_buffer(WMTRenderCommandSetObjectBuffer, vb_offset + uint64_t(i) * vb_stride, SM50_BINDING_INDEX_VERTEX_BUFFER);
+      }
+      set_buffer(WMTRenderCommandSetObjectBuffer, ib_args_offset + i * sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS),
+                 SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      auto &cmd_mesh = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+      cmd_mesh.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+      cmd_mesh.indirect_args_buffer = allocator_->gpu_heap_buffer_;
+      cmd_mesh.indirect_args_offset = draw_args_offset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
+      cmd_mesh.object_threadgroup_size = object_size;
+      cmd_mesh.mesh_threadgroup_size = mesh_size;
+    }
+    if (encode_binding) /* the bindings are the last command's now */
+      dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature, DirtyState::VertexBuffer);
+  }
+
   void STDMETHODCALLTYPE ExecuteIndirect(
       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
@@ -3496,84 +3590,10 @@ public:
       debug_draw_desc_ = str::format("ExecuteIndirect max=", MaxCommandCount, " count_buf=", pCountBuffer ? 1 : 0,
                                      " type=", (unsigned)sig->CommandType, " rootargs=", sig->UpdateRootArguments);
 
-    if (pso_graphics_ && (pso_graphics_->is_geometry || pso_graphics_->is_tess)) {
-      bool is_indexed = (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED);
-      uint32_t stride = sig->ByteStride ? sig->ByteStride : (is_indexed ? 20u : 16u);
-      auto [vpw, vinc] = get_gs_vertex_count(topology_);
-      uint32_t divisor = pso_graphics_->is_tess ? cp_count : vinc;
-      uint32_t ppg = pso_graphics_->is_tess ? 32u / std::max(pso_graphics_->tess_threads_per_patch, 1u) : 1u;
-      if (pso_graphics_->is_tess)
-        divisor = std::max(cp_count * ppg, 1u);
-
-      std::vector<std::pair<uint64_t, uint64_t>> prep_slots;
-      prep_slots.reserve(MaxCommandCount);
-      FlushPendingQueries(true);
-      StartInternalComputePass();
-      static_cast<ComputeEncoderData *>(allocator_->encoder_current)->has_work = true;
-      auto &setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      setpso.type = WMTComputeCommandSetPSO;
-      setpso.pso = device_->pso_prepare_emulated_indirect_draw;
-      setpso.threadgroup_size = {1, 1, 1};
-      for (UINT i = 0; i < MaxCommandCount; i++) {
-        auto [dptr, doff] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
-        auto [tptr, tooff] = allocator_->AllocateGPUHeap(16, 16);
-        (void)dptr; (void)tptr;
-        prep_slots.push_back({doff, tooff});
-        EncodeComputeBuffer(arg_buffer->buffer->current()->buffer(), ArgBufferOffset + uint64_t(i) * stride, 0);
-        EncodeComputeBuffer(count_mtl_buf ? count_mtl_buf : allocator_->visibility_buffer_, count_mtl_buf ? CountBufferOffset : 0, 1);
-        EncodeComputeBuffer(predication_active_ ? predication_mtl_buffer_ : allocator_->visibility_buffer_, predication_active_ ? predication_buffer_offset_ : 0, 2);
-        EncodeComputeBuffer(allocator_->gpu_heap_buffer_, doff, 3);
-        EncodeComputeBuffer(allocator_->gpu_heap_buffer_, tooff, 4);
-        struct {
-          uint64_t index_buf_va;
-          uint32_t cmd_index, is_indexed, divisor, is_tess, index_fmt, max_count, has_count_buf, has_pred_buf, pred_op;
-        } params{
-            index_buffer_address,
-            i,
-            is_indexed ? 1u : 0u,
-            divisor,
-            pso_graphics_->is_tess ? 1u : 0u,
-            index_type == WMTIndexTypeUInt32 ? (uint32_t)DXGI_FORMAT_R32_UINT : (uint32_t)DXGI_FORMAT_R16_UINT,
-            MaxCommandCount,
-            count_mtl_buf ? 1u : 0u,
-            predication_active_ ? 1u : 0u,
-            (uint32_t)predication_op_,
-        };
-        EncodeComputeBytes(params, 5);
-        auto &d = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-        d.type = WMTComputeCommandDispatch;
-        d.size = {1, 1, 1};
-      }
-      allocator_->InvalidateCurrentPass();
-      dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-
-      DrawProbe probe(this, "IndirectMesh", MaxCommandCount, 0, 0, 0);
-      DrawCallStatus status = PreDraw(false);
-      if (status == DrawCallStatus::Invalid)
-        return;
-      static_cast<RenderEncoderData *>(allocator_->encoder_current)->has_work = true;
-      if (active_occlusion_.active && active_occlusion_.in_render_pass)
-        active_occlusion_.has_draw = true;
-      if (active_stats_.active && active_stats_.vis_in_render_pass)
-        active_stats_.has_draw = true;
-      for (UINT i = 0; i < MaxCommandCount; i++) {
-        auto &cmd_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        cmd_args.type = WMTRenderCommandSetObjectBuffer;
-        cmd_args.buffer = allocator_->gpu_heap_buffer_;
-        cmd_args.offset = prep_slots[i].first;
-        cmd_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
-        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
-        cmd.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
-        cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-        cmd.indirect_args_offset = prep_slots[i].second;
-        if (status == DrawCallStatus::Tessellation) {
-          cmd.object_threadgroup_size = {pso_graphics_->tess_threads_per_patch, ppg, 1};
-          cmd.mesh_threadgroup_size = {32, 1, 1};
-        } else {
-          cmd.object_threadgroup_size = {vpw, 1, 1};
-          cmd.mesh_threadgroup_size = {1, 1, 1};
-        }
-      }
+    if (!pso_graphics_)
+      return;
+    if (pso_graphics_->is_geometry || pso_graphics_->is_tess) {
+      ExecuteIndirectMesh(sig, MaxCommandCount, ArgBufferAddress, CountBufferAddress, cp_count);
       return;
     }
 
@@ -3648,9 +3668,7 @@ public:
                 encode_binding ? 1 : 0, ")");
       return;
     }
-    auto cmd = allocator_->EncodeIndirectRenderCommand(
-        sig, pso_graphics_->GetRenderPipelineVariant(topology_, pass_color_formats_), MaxCommandCount
-    );
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount);
     cmd->max_count_buffer = CountBufferAddress;
     cmd->argument_buffer = ArgBufferAddress;
     cmd->primitive_type = primitive_type;

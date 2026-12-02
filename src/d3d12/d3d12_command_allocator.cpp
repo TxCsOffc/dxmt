@@ -288,7 +288,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
     auto &cmd_setpso_res = EncodeComputeCommand<wmtcmd_compute_setpso>();
     cmd_setpso_res.type = WMTComputeCommandSetPSO;
     cmd_setpso_res.pso = pCmdSig->compute_resolver;
-    cmd_setpso_res.threadgroup_size = {1, 1, 1};
+    cmd_setpso_res.threadgroup_size = {32, 1, 1};
 
     auto &cmd_argbuf_res = EncodeComputeCommand<wmtcmd_compute_setbuffer>();
     cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
@@ -297,8 +297,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
     cmd_argbuf_res.index = 30;
 
     auto &cmd_dispatch_res = EncodeComputeCommand<wmtcmd_compute_dispatch>();
-    cmd_dispatch_res.type = WMTComputeCommandDispatch;
-    cmd_dispatch_res.size = {1, 1, 1};
+    cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
+    cmd_dispatch_res.size = {MaxCount, 1, 1};
 
     /* the indirect command buffer is read only after the resolver has written it */
     auto &cmd_barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
@@ -323,108 +323,78 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
 
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
-    MTLD3D12CommandSignature *pCmdSig, WMT::RenderPipelineState RestorePSO, size_t MaxCount
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount
 ) {
-  WMTIndirectCommandBufferInfo info;
-  info.inherit_buffers = !(pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments);
-  info.inherit_pso = 1;
-  info.inherit_cull_mode = 1;
-  info.inherit_fill_mode = 1;
-  info.inherit_front_facing = 1;
-  info.inherit_depth_bias = 1;
-  info.inherit_depth_clip_mode = 1;
-  info.inherit_depth_stencil_state = 1;
-  info.support_color_attachment_mapping = 0;
-  info.support_dynamic_attribute_stride = 0;
-  info.support_ray_tracing = 0;
-  info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
-                                                                                : WMTIndirectCommandTypeDraw;
-  info.max_vertex_buffer_binding = 31;
-  info.max_fragment_buffer_binding = 31;
-  info.max_object_buffer_binding = 0;
-  info.max_mesh_buffer_binding = 0;
-  info.max_kernel_buffer_binding = 0;
-  info.max_kernel_threadgroup_memory_binding = 0;
-  info.max_object_threadgroup_memory_binding = 0;
-  info.gpu_resource_id = 0;
-
-  auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModePrivate);
-  dbgstats::icbs++;
+  const bool use_emulated_mesh = pPSO->is_geometry || pPSO->is_tess;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
 
   auto data = reinterpret_cast<IndirectRenderCommandData *>(Ptr);
 
-  data->cmd_buf = info.gpu_resource_id;
+  // the rest is populated outside
+  *data = {};
   data->max_count = MaxCount;
+  if (pPSO->is_geometry)
+    data->flags |= kIndirectRenderCommandFlagIsGeometry;
+  if (pPSO->is_tess)
+    data->flags |= kIndirectRenderCommandFlagIsTessellation;
 
-  {
-    // populated outside
-    data->max_count_buffer = 0;
-    data->argument_buffer = 0;
-    data->rootsig_qwords = 0;
-    data->rootsig_qwords_stride = 0;
-    data->static_samplers = 0;
-    data->vertex_buffer = 0;
-    data->vertex_argbuf_stride = 0;
-    data->primitive_type = 0;
-    data->index_buffer = 0;
-    data->index_buffer_format = {};
-    data->predication_buffer = 0;
-    data->predication_op = 0;
-    data->predication_pad = 0;
-  }
+  if (!use_emulated_mesh) {
+    WMTIndirectCommandBufferInfo info;
+    info.inherit_buffers =
+        !(pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments);
+    info.inherit_pso = 1;
+    info.inherit_cull_mode = 1;
+    info.inherit_fill_mode = 1;
+    info.inherit_front_facing = 1;
+    info.inherit_depth_bias = 1;
+    info.inherit_depth_clip_mode = 1;
+    info.inherit_depth_stencil_state = 1;
+    info.support_color_attachment_mapping = 0;
+    info.support_dynamic_attribute_stride = 0;
+    info.support_ray_tracing = 0;
+    info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
+                                                                                  : WMTIndirectCommandTypeDraw;
+    info.max_vertex_buffer_binding = 31;
+    info.max_fragment_buffer_binding = 31;
+    info.max_object_buffer_binding = 0;
+    info.max_mesh_buffer_binding = 0;
+    info.max_kernel_buffer_binding = 0;
+    info.max_kernel_threadgroup_memory_binding = 0;
+    info.max_object_threadgroup_memory_binding = 0;
+    info.gpu_resource_id = 0;
 
-  {
-    /**
-     * TODO: move these out?
-     */
+    auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModePrivate);
+    dbgstats::icbs++;
 
-    auto &cmd_use_icb = EncodeRenderCommand<wmtcmd_render_useresource>();
-    cmd_use_icb.type = WMTRenderCommandUseResource;
-    cmd_use_icb.stages = WMTRenderStageVertex;
+    data->cmd_buf = info.gpu_resource_id;
+
+    auto &cmd_use_icb = EncodeRenderPrepassCommand<wmtcmd_compute_useresource>();
+    cmd_use_icb.type = WMTComputeCommandUseResource;
     cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
     cmd_use_icb.resource = icb;
 
-    auto &cmd_setpso_res = EncodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_setpso_res.type = WMTRenderCommandSetPSO;
-    cmd_setpso_res.pso = pCmdSig->render_resolver;
-
-    auto &cmd_argbuf_res = EncodeRenderCommand<wmtcmd_render_setbuffer>();
-    cmd_argbuf_res.type = WMTRenderCommandSetVertexBuffer;
-    cmd_argbuf_res.buffer = gpu_heap_buffer_;
-    cmd_argbuf_res.offset = Offset;
-    cmd_argbuf_res.index = 30;
-
-    auto &cmd_draw_res = EncodeRenderCommand<wmtcmd_render_draw>();
-    cmd_draw_res.type = WMTRenderCommandDraw;
-    cmd_draw_res.primitive_type = WMTPrimitiveTypePoint;
-    cmd_draw_res.vertex_start = 0;
-    cmd_draw_res.vertex_count = 1;
-    cmd_draw_res.base_instance = 0;
-    cmd_draw_res.instance_count = 1;
-
-    /* the resolver writes the ICB from a vertex function; make those writes visible to the
-     * draws executed from it below */
-    if (DebugPsoFilter::get().flag(DebugPsoFilter::kIcbBarrier)) { /* experiment only: stalls the pass */
-      auto &cmd_barrier = EncodeRenderCommand<wmtcmd_render_memory_barrier>();
-      cmd_barrier.type = WMTRenderCommandMemoryBarrier;
-      cmd_barrier.scope = WMTBarrierScopeBuffers;
-      cmd_barrier.stages_after = WMTRenderStageVertex;
-      cmd_barrier.stages_before = WMTRenderStages(WMTRenderStageVertex | WMTRenderStageFragment);
-    }
-
-    auto &cmd_setpso = EncodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_setpso.type = WMTRenderCommandSetPSO;
-    cmd_setpso.pso = RestorePSO;
+    auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();
+    cmd.type = WMTRenderCommandExecuteCommandsInBuffer;
+    cmd.indirect_command_buffer = icb;
+    cmd.location = 0;
+    cmd.length = MaxCount;
   }
 
-  auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();
-  cmd.type = WMTRenderCommandExecuteCommandsInBuffer;
-  cmd.indirect_command_buffer = icb;
-  cmd.location = 0;
-  cmd.length = MaxCount;
+  auto &cmd_setpso_res = EncodeRenderPrepassCommand<wmtcmd_compute_setpso>();
+  cmd_setpso_res.type = WMTComputeCommandSetPSO;
+  cmd_setpso_res.pso = pCmdSig->compute_resolver;
+  cmd_setpso_res.threadgroup_size = {32, 1, 1};
 
+  auto &cmd_argbuf_res = EncodeRenderPrepassCommand<wmtcmd_compute_setbuffer>();
+  cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
+  cmd_argbuf_res.buffer = gpu_heap_buffer_;
+  cmd_argbuf_res.offset = Offset;
+  cmd_argbuf_res.index = 30;
+
+  auto &cmd_dispatch_res = EncodeRenderPrepassCommand<wmtcmd_compute_dispatch>();
+  cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
+  cmd_dispatch_res.size = {MaxCount, 1, 1};
 
   return data;
 }
@@ -543,6 +513,9 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startRenderPass() {
   render->cmd_head.type = WMTRenderCommandNop;
   render->cmd_head.next.set(0);
   render->cmd_tail = (wmtcmd_base *)&render->cmd_head;
+  render->cmd_prepass_head.type = WMTComputeCommandNop;
+  render->cmd_prepass_head.next.set(nullptr);
+  render->cmd_prepass_tail = (wmtcmd_base *)&render->cmd_prepass_head;
   render->dsv_planar_flags = 0;
   render->dsv_readonly_flags = 0;
   render->render_target_count = 0;

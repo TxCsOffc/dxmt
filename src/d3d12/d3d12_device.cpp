@@ -228,7 +228,6 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       make_cs("cs_resolve_msaa_float", pso_resolve_msaa_float);
       make_cs("cs_resolve_msaa_uint", pso_resolve_msaa_uint);
       make_cs("cs_resolve_msaa_depth", pso_resolve_msaa_depth);
-      make_cs("cs_prepare_emulated_indirect_draw", pso_prepare_emulated_indirect_draw);
       make_cs("cs_rt_convert_instances", pso_rt_convert_instances);
       make_cs("cs_rt_write_u64", pso_rt_write_u64);
       make_cs("cs_rt_set_va_slots", pso_rt_set_va_slots);
