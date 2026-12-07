@@ -16,6 +16,8 @@ enum class ScalerDataType {
   Half,
   Short,
   UShort,
+  /* 64-bit unsigned: texture atomics (min, max) on Apple 9+ */
+  ULong,
 };
 
 enum class ResourceType {
@@ -52,6 +54,8 @@ enum class InputAttribute {
   PrimitiveId,
   CoverageMask,
   SampleIndex,
+  /* float3: SV_Barycentrics (fragment) */
+  BarycentricCoord,
 
   /* Hull */
   OutputControlPointId,

@@ -393,6 +393,10 @@ setup_binding_rootsig(
       if (shader_type == D3D10_SB_PIXEL_SHADER)
         return true;
       break;
+    case D3D12_SHADER_VISIBILITY_MESH:
+      if (shader_type == dxmt::dxbc::kMeshShaderType)
+        return true;
+      break;
     default:
       break;
     }

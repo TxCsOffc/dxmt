@@ -107,7 +107,8 @@ AIRBuilder::CreateAtomicRMW(
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
 
-  if (Texture.sample_type != Texture::sample_int && Texture.sample_type != Texture::sample_uint) {
+  if (Texture.sample_type != Texture::sample_int && Texture.sample_type != Texture::sample_uint &&
+      Texture.sample_type != Texture::sample_ulong) {
     debug << "invalid operation: atomic operation on non integer texture.\n";
     return nullptr; // TODO:
   }
@@ -126,6 +127,71 @@ AIRBuilder::CreateAtomicRMW(
           {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
       }
   );
+
+  if (Texture.sample_type == Texture::sample_ulong) {
+    // 64-bit texture atomics (MSL 3.1, Apple 9 and later): only minimum and maximum, which have no
+    // returned value: air.atomic_{min,max}_explicit_<texture>.u.v4i64 (texture, coordinate,
+    // [array index], [offset: zeros, for 2D, 2D array and 3D], value, memory order, scope).
+    const char *Name = nullptr;
+    switch (Op) {
+    case llvm::AtomicRMWInst::Min:
+    case llvm::AtomicRMWInst::UMin:
+      Name = "min";
+      break;
+    case llvm::AtomicRMWInst::Max:
+    case llvm::AtomicRMWInst::UMax:
+      Name = "max";
+      break;
+    default:
+      debug << "invalid operation: only min and max are atomic on a 64-bit texture.\n";
+      return nullptr;
+    }
+    SmallVector<Value *> Ops64;
+    SmallVector<Type *> Tys64;
+    Tys64.push_back(getTextureHandleType(Texture));
+    Ops64.push_back(Handle);
+    auto *PosTy = getTextureRWPositionType(Texture);
+    Tys64.push_back(PosTy);
+    Ops64.push_back(Pos);
+    if (TexInfo.is_array) {
+      Tys64.push_back(getIntTy());
+      Ops64.push_back(ArrayIndex);
+    }
+    if (PosTy->isVectorTy()) {
+      Tys64.push_back(PosTy);
+      Ops64.push_back(Constant::getNullValue(PosTy)); // offset
+    }
+    Tys64.push_back(getTexelType(Texture));
+    Ops64.push_back(ValVec4);
+    Tys64.push_back(getIntTy());
+    Ops64.push_back(getInt(0)); // memory order relaxed
+    Tys64.push_back(getIntTy());
+    Ops64.push_back(getInt(Texture.memory_access));
+    std::string Fn64 = std::string("air.atomic_") + Name + "_explicit_" + TexInfo.air_symbol_suffix + ".u.v4i64";
+    auto Callee = getModule()->getOrInsertFunction(
+        Fn64, llvm::FunctionType::get(Type::getVoidTy(Context), Tys64, false), Attrs
+    );
+    builder.CreateCall(Callee, Ops64);
+    {
+      // 64-bit texture atomics need AIR 2.8 (target air64_v28): in a module that says AIR 2.7 /
+      // air64-apple-macosx15.0.0 Apple's backend (MTLCompilerService) crashes in llvm::TypeFinder when it
+      // builds the pipeline. A module that already says 2.8 or later (Metal 4 vertex values) is left alone.
+      auto *M = getModule();
+      bool bump = true;
+      if (auto *V = M->getNamedMetadata("air.version"))
+        if (V->getNumOperands() && V->getOperand(0)->getNumOperands() >= 2)
+          if (auto *Minor = mdconst::dyn_extract<ConstantInt>(V->getOperand(0)->getOperand(1)))
+            bump = Minor->getZExtValue() < 8;
+      if (bump) {
+        if (auto *Old = M->getNamedMetadata("air.version"))
+          M->eraseNamedMetadata(Old);
+        auto U32 = [&](uint32_t X) { return ConstantAsMetadata::get(ConstantInt::get(Context, APInt{32, X, false})); };
+        M->getOrInsertNamedMetadata("air.version")->addOperand(MDTuple::get(Context, {U32(2), U32(8), U32(0)}));
+        M->setTargetTriple("air64_v28-apple-macosx26.0.0");
+      }
+    }
+    return ConstantAggregateZero::get(getTexelType(Texture));
+  }
 
   SmallVector<Value *> Ops;
   SmallVector<Type *> Tys;
@@ -296,6 +362,8 @@ AIRBuilder::getTexelType(const Texture &Texture) {
     return getIntTy(4);
   if (Texture.sample_type == Texture::sample_short || Texture.sample_type == Texture::sample_ushort)
     return FixedVectorType::get(Type::getInt16Ty(getContext()), 4);
+  if (Texture.sample_type == Texture::sample_ulong)
+    return FixedVectorType::get(Type::getInt64Ty(getContext()), 4);
   if (Texture.sample_type == Texture::sample_half)
     return getHalfTy(4);
   llvm_unreachable("unhandled sample type");
@@ -1314,6 +1382,20 @@ AIRBuilder::CreateSIMDIsFirst() {
 }
 
 CallInst *
+AIRBuilder::CreateSIMDIsHelperThread() {
+  auto &Context = getContext();
+  auto Attrs = AttributeList::get(
+      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
+  );
+
+  return builder.CreateCall(getModule()->getOrInsertFunction(
+      "air.simd_is_helper_thread", FunctionType::get(builder.getInt1Ty(), {}, false), Attrs
+  ));
+}
+
+CallInst *
 AIRBuilder::CreateSIMDOp(SIMDOp Op, Value *Operand, bool Signed, bool Prefix, bool InclusivePrefix) {
   static char const *FnNames[] = {
       "sum", "product", "min", "max", "and", "or", "xor",
@@ -1338,7 +1420,12 @@ AIRBuilder::CreateSIMDOp(SIMDOp Op, Value *Operand, bool Signed, bool Prefix, bo
   else
     FnName += "simd_";
   FnName += FnNames[Op];
-  FnName += getTypeOverloadSuffix(OperandType, Signed ? Signedness::Signed : Signedness::Unsigned);
+  // Apple names the floating point forms air.simd_sum.f32 / .f16 (no "f." that integer-signedness suffixes have).
+  FnName += getTypeOverloadSuffix(
+      OperandType, OperandType->getScalarType()->isFloatingPointTy()
+                       ? Signedness::DontCare
+                       : (Signed ? Signedness::Signed : Signedness::Unsigned)
+  );
   auto Fn = getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
   return builder.CreateCall(Fn, {Operand});
 }
@@ -1686,6 +1773,53 @@ AIRBuilder::CreateInterpolateAtCenter(Value *Interpoant, bool Perspective) {
   );
 
   return builder.CreateCall(Fn, {Interpoant});
+}
+
+Value *
+AIRBuilder::CreateGetVertexValue(Value *VertexValue, Value *VertexIndex, const std::string &TypeName) {
+  auto &Context = getContext();
+  std::string Base = TypeName;
+  unsigned Count = 1;
+  if (!Base.empty() && Base.back() >= '2' && Base.back() <= '4') {
+    Count = Base.back() - '0';
+    Base.pop_back();
+  }
+  Type *Scalar = nullptr;
+  std::string Suffix;
+  if (Base == "float") {
+    Scalar = Type::getFloatTy(Context);
+    Suffix = "f32";
+  } else if (Base == "half") {
+    Scalar = Type::getHalfTy(Context);
+    Suffix = "f16";
+  } else if (Base == "int") {
+    Scalar = Type::getInt32Ty(Context);
+    Suffix = "i32";
+  } else if (Base == "uint") {
+    Scalar = Type::getInt32Ty(Context);
+    Suffix = "i32";
+  } else {
+    return nullptr;
+  }
+  Type *Ty = Count == 1 ? Scalar : (Type *)FixedVectorType::get(Scalar, Count);
+  std::string Name = "air.get_vertex_value.";
+  if (Base == "int")
+    Name += "s.";
+  else if (Base == "uint")
+    Name += "u.";
+  Name += (Count == 1 ? "" : "v" + std::to_string(Count)) + Suffix;
+  auto Attrs = AttributeList::get(
+      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+  );
+  auto Fn = getModule()->getOrInsertFunction(
+      Name, FunctionType::get(Ty, {VertexValue->getType(), builder.getInt32Ty()}, false), Attrs
+  );
+  return builder.CreateCall(Fn, {VertexValue, VertexIndex});
 }
 
 Value *

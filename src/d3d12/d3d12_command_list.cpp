@@ -60,6 +60,7 @@ enum class DrawCallStatus {
   Ordinary,
   Geometry,
   Tessellation,
+  Mesh,
 };
 
 inline bool
@@ -734,8 +735,10 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Close() {
-    if (encoder_count < std::numeric_limits<size_t>::max())
+    if (encoder_count < std::numeric_limits<size_t>::max()) {
+      ERR("D3D12GraphicsCommandList::Close: the list is not open");
       return E_FAIL;
+    }
     if (type_ != D3D12_COMMAND_LIST_TYPE_BUNDLE) {
       if (active_occlusion_.active) {
         pending_occlusion_ops_.push_back({
@@ -763,13 +766,17 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
-    if (encoder_count == std::numeric_limits<size_t>::max())
+    if (encoder_count == std::numeric_limits<size_t>::max()) {
+      ERR("D3D12GraphicsCommandList::Reset: the list is still open (Close was not called or failed)");
       return E_FAIL;
+    }
     pix_events_.clear();
     discarded_.clear();
     dd_rec_ = 0;
     dd_idx_ = 0;
     HRESULT hr = Initialize(pAllocator, pInitialState);
+    if (FAILED(hr))
+      ERR("D3D12GraphicsCommandList::Reset: Initialize failed ", std::hex, hr);
     if (SUCCEEDED(hr) && allocator_)
       allocator_->pass_label_ = nullptr;
     return hr;
@@ -1132,9 +1139,10 @@ public:
       dirty_state_.clr(DirtyState::GraphicsPipelineState);
     }
 
-    auto status = pso_graphics_->is_geometry ? DrawCallStatus::Geometry
-                  : pso_graphics_->is_tess   ? DrawCallStatus::Tessellation
-                                             : DrawCallStatus::Ordinary;
+    auto status = pso_graphics_->is_mesh       ? DrawCallStatus::Mesh
+                  : pso_graphics_->is_geometry ? DrawCallStatus::Geometry
+                  : pso_graphics_->is_tess     ? DrawCallStatus::Tessellation
+                                               : DrawCallStatus::Ordinary;
 
     if (dirty_state_.test(DirtyState::VertexBuffer)) {
       auto [Offset, Stride] = PopulateVertexBufferTable(1);
@@ -1618,6 +1626,14 @@ public:
 
     if (!pso_compute_)
         return false;
+
+    {
+      /* debug: the title relies on the console running dispatches in order (a clear followed by an atomic add
+       * without a barrier in between); DXMT_COMPUTE_BARRIERS=1 puts a barrier before every dispatch */
+      static const bool every_dispatch = env::getEnvVar("DXMT_COMPUTE_BARRIERS") == "1";
+      if (every_dispatch)
+        EncodeComputeMemoryBarrier();
+    }
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
@@ -3453,7 +3469,24 @@ public:
     cmd->predication_buffer = predication_active_ ? predication_gpu_addr_ : 0;
     cmd->predication_op = (uint32_t)predication_op_;
     WMTSize object_size, mesh_size;
-    if (status == DrawCallStatus::Tessellation) {
+    uint64_t mesh_scratch_capacity = 0;
+    if (status == DrawCallStatus::Mesh) {
+      EnsureMeshScratch();
+      if (!device_->mesh_scratch || !pso_graphics_->mesh_group_stride)
+        return;
+      {
+        static std::atomic<uint32_t> n_total{0};
+        uint32_t t = ++n_total;
+        if (t <= 20 || (t % 2000) == 0)
+          WARN("ExecuteIndirect mesh #", t, ": max ", MaxCommandCount, " stride ", pso_graphics_->mesh_group_stride,
+               " maxprim ", pso_graphics_->mesh_max_primitives);
+      }
+      mesh_scratch_capacity = device_->mesh_scratch_size / (uint64_t(pso_graphics_->mesh_group_stride) * 4);
+      cmd->mesh_arg1 = pso_graphics_->mesh_max_primitives * 3;
+      cmd->mesh_arg2 = (uint32_t)std::min<uint64_t>(mesh_scratch_capacity, 0x7fffffffu);
+      object_size = {pso_graphics_->mesh_threads[0], pso_graphics_->mesh_threads[1], pso_graphics_->mesh_threads[2]};
+      mesh_size = {1, 1, 1};
+    } else if (status == DrawCallStatus::Tessellation) {
       const uint32_t threads_per_patch = std::max<uint32_t>(pso_graphics_->tess_threads_per_patch, 1u);
       cmd->control_point_count = cp_count;
       cmd->threads_per_patch = threads_per_patch;
@@ -3497,6 +3530,8 @@ public:
       set_buffer(WMTRenderCommandSetMeshBuffer, samplers_offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
     }
 
+    auto pass2_pso = status == DrawCallStatus::Mesh ? pso_graphics_->GetRenderPipelineVariant(topology_, pass_color_formats_)
+                                                    : WMT::RenderPipelineState{};
     for (UINT i = 0; i < MaxCommandCount; i++) {
       if (encode_binding) {
         auto rootargs = rootargs_offset + i * sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
@@ -3505,6 +3540,50 @@ public:
         set_buffer(WMTRenderCommandSetMeshBuffer, rootargs, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
         if (vb_stride)
           set_buffer(WMTRenderCommandSetObjectBuffer, vb_offset + uint64_t(i) * vb_stride, SM50_BINDING_INDEX_VERTEX_BUFFER);
+      }
+      if (status == DrawCallStatus::Mesh) {
+        /* two passes per command (see DispatchMesh); the resolver wrote the draw arguments of the second pass and
+           the object function's arguments into the command's slot (32 bytes) */
+        const uint64_t slot = ib_args_offset + uint64_t(i) * sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS);
+        auto &cmd_pso1 = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+        cmd_pso1.type = WMTRenderCommandSetPSO;
+        cmd_pso1.pso = pso_graphics_->pso_mesh_pass.handle;
+        set_buffer(WMTRenderCommandSetObjectBuffer, slot + 16, 28);
+        auto &cmd_scratch1 = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_scratch1.type = WMTRenderCommandSetObjectBuffer;
+        cmd_scratch1.buffer = device_->mesh_scratch.handle;
+        cmd_scratch1.offset = 0;
+        cmd_scratch1.index = 29;
+        auto &cmd_mesh1 = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+        cmd_mesh1.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+        cmd_mesh1.indirect_args_buffer = allocator_->gpu_heap_buffer_;
+        cmd_mesh1.indirect_args_offset = draw_args_offset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
+        cmd_mesh1.object_threadgroup_size = object_size;
+        cmd_mesh1.mesh_threadgroup_size = mesh_size;
+        auto &barrier1 = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
+        barrier1.type = WMTRenderCommandMemoryBarrier;
+        barrier1.scope = WMTBarrierScopeBuffers;
+        barrier1.stages_before = WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh);
+        barrier1.stages_after = WMTRenderStageVertex;
+        auto &cmd_pso2 = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+        cmd_pso2.type = WMTRenderCommandSetPSO;
+        cmd_pso2.pso = pass2_pso;
+        auto &cmd_scratch2 = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_scratch2.type = WMTRenderCommandSetVertexBuffer;
+        cmd_scratch2.buffer = device_->mesh_scratch.handle;
+        cmd_scratch2.offset = 0;
+        cmd_scratch2.index = 29;
+        auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
+        cmd_draw.type = WMTRenderCommandDrawIndirect;
+        cmd_draw.primitive_type = WMTPrimitiveTypeTriangle;
+        cmd_draw.indirect_args_buffer = allocator_->gpu_heap_buffer_;
+        cmd_draw.indirect_args_offset = slot;
+        auto &barrier2 = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
+        barrier2.type = WMTRenderCommandMemoryBarrier;
+        barrier2.scope = WMTBarrierScopeBuffers;
+        barrier2.stages_before = WMTRenderStageVertex;
+        barrier2.stages_after = WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh);
+        continue;
       }
       set_buffer(WMTRenderCommandSetObjectBuffer, ib_args_offset + i * sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS),
                  SM50_BINDING_INDEX_DRAW_ARGUMENTS);
@@ -3574,6 +3653,39 @@ public:
         pending_indirect_stats_ops_.push_back(std::move(op));
       }
 
+      {
+        static std::atomic<uint32_t> seen_keys{0};
+        static std::atomic<uint64_t> keys[64];
+        uint64_t key = uint64_t(MaxCommandCount) | (uint64_t(sig->ByteStride) << 24) | (uint64_t(pCountBuffer ? 1 : 0) << 40) |
+                       (uint64_t(sig->UpdateRootArguments ? 1 : 0) << 41) | (uint64_t(sig->NumArgumentDescs) << 42) |
+                       (uint64_t(predication_active_ ? 1 : 0) << 50);
+        bool known = false;
+        for (uint32_t k = 0; k < seen_keys && k < 64; k++)
+          if (keys[k].load() == key)
+            known = true;
+        if (!known && seen_keys < 64) {
+          keys[seen_keys++] = key;
+          WARN("ExecuteIndirect compute: max ", MaxCommandCount, " stride ", sig->ByteStride, " count ", pCountBuffer ? 1 : 0,
+               " rootargs ", sig->UpdateRootArguments ? 1 : 0, " descs ", sig->NumArgumentDescs, " pred ",
+               predication_active_ ? 1 : 0);
+        }
+      }
+      static const bool native_cs_indirect = env::getEnvVar("DXMT_NATIVE_CS_INDIRECT") == "1";
+      if (native_cs_indirect && !pCountBuffer && !predication_active_ && sig->NumArgumentDescs == 1 &&
+          !sig->UpdateRootArguments && MaxCommandCount <= 256) {
+        uint64_t arg_offset = 0;
+        auto *arg_alloc = device_->LookupBufferByVA(ArgBufferAddressVA(arg_buffer, ArgBufferOffset), &arg_offset);
+        if (arg_alloc) {
+          auto stride = sig->ByteStride ? sig->ByteStride : 12u;
+          for (UINT i = 0; i < MaxCommandCount; i++) {
+            auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
+            cmd_dispatch.type = WMTComputeCommandDispatchIndirect;
+            cmd_dispatch.indirect_args_buffer = arg_alloc->buffer();
+            cmd_dispatch.indirect_args_offset = arg_offset + uint64_t(i) * stride;
+          }
+          return;
+        }
+      }
       auto cmd = allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
       cmd->max_count_buffer = CountBufferAddress;
       cmd->argument_buffer = ArgBufferAddress;
@@ -3593,9 +3705,9 @@ public:
 
       return;
     }
-    WMTPrimitiveType primitive_type;
-    uint32_t cp_count;
-    if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+    WMTPrimitiveType primitive_type = WMTPrimitiveTypeTriangle;
+    uint32_t cp_count = 0;
+    if (!(pso_graphics_ && pso_graphics_->is_mesh) && !to_metal_primitive_type(topology_, primitive_type, cp_count))
       return;
     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
     if (pso_graphics_ && pso_graphics_->debug_id)
@@ -3604,7 +3716,7 @@ public:
 
     if (!pso_graphics_)
       return;
-    if (pso_graphics_->is_geometry || pso_graphics_->is_tess) {
+    if (pso_graphics_->is_geometry || pso_graphics_->is_tess || pso_graphics_->is_mesh) {
       ExecuteIndirectMesh(sig, MaxCommandCount, ArgBufferAddress, CountBufferAddress, cp_count);
       return;
     }
@@ -5240,9 +5352,123 @@ public:
   void STDMETHODCALLTYPE RSSetShadingRate(D3D12_SHADING_RATE rate, const D3D12_SHADING_RATE_COMBINER *combiners) {}
   void STDMETHODCALLTYPE RSSetShadingRateImage(ID3D12Resource *image) {}
 
-  /* ID3D12GraphicsCommandList6: mesh shaders are reported unsupported. */
+  void
+  EnsureMeshScratch() {
+    std::lock_guard<dxmt::mutex> lock(device_->mesh_scratch_lock);
+    if (device_->mesh_scratch)
+      return;
+    WMTBufferInfo info{};
+    info.length = device_->mesh_scratch_size = 256ull << 20;
+    info.options = env::getEnvVar("DXMT_MESH_DEBUG") == "1" ? WMTResourceStorageModeShared : WMTResourceStorageModePrivate;
+    device_->mesh_scratch = device_->GetMTLDevice().newBuffer(info);
+    device_->mesh_scratch_cpu = info.memory.ptr;
+    if (device_->mesh_scratch)
+      device_->RegisterResidency(device_->mesh_scratch);
+  }
+
+  /* ID3D12GraphicsCommandList6: a mesh pipeline without amplification stage. Pass 1 (a mesh pipeline without
+   * rasterization) runs the groups and writes their outputs to a scratch buffer, pass 2 draws the triangles from it;
+   * a dispatch bigger than the scratch buffer is done in chunks. */
   void STDMETHODCALLTYPE DispatchMesh(UINT x, UINT y, UINT z) {
-    ERR_ONCE("DispatchMesh: mesh shaders are not supported");
+    DrawProbe probe(this, "DispatchMesh", x, y, z, 0);
+    DrawCallStatus status = PreDraw();
+    if (status == DrawCallStatus::Invalid)
+      return;
+    if (status != DrawCallStatus::Mesh) {
+      ERR_ONCE("DispatchMesh: the pipeline state is not a mesh pipeline");
+      return;
+    }
+    uint64_t groups = uint64_t(x) * y * z;
+    if (!groups)
+      return;
+    auto *pso = pso_graphics_.ptr();
+    uint64_t stride_bytes = uint64_t(pso->mesh_group_stride) * 4;
+    if (!stride_bytes || !pso->mesh_max_primitives)
+      return;
+
+    EnsureMeshScratch();
+    if (!device_->mesh_scratch) {
+      ERR_ONCE("DispatchMesh: no scratch buffer");
+      return;
+    }
+    uint64_t chunk = std::max<uint64_t>(1, std::min<uint64_t>(groups, device_->mesh_scratch_size / stride_bytes));
+    {
+      static std::atomic<uint32_t> n_logged{0}, n_total{0};
+      uint32_t t = ++n_total;
+      if (n_logged < 4 || (t % 90) == 0) {
+        n_logged++;
+        WARN("DispatchMesh #", t, ": groups ", x, "x", y, "x", z, " stride ", stride_bytes, " maxprim ",
+             pso->mesh_max_primitives, " threads ", pso->mesh_threads[0], " chunk ", chunk);
+        if (device_->mesh_scratch_cpu && t > 1) {
+          auto *w = (const uint32_t *)device_->mesh_scratch_cpu;
+          uint32_t st = pso->mesh_group_stride, nz = 0;
+          for (uint64_t g = 0; g < std::min<uint64_t>(groups, 92); g++)
+            nz += w[g * st] != 0;
+          WARN("  scratch: groups with np!=0: ", nz, " g0: np=", w[0], " idx ", w[4], ",", w[5], " ", w[6],
+               " v0=", std::hexfloat, *(float *)&w[4 + ((pso->mesh_max_primitives * 3 + 3) & ~3u)], " ",
+               *(float *)&w[5 + ((pso->mesh_max_primitives * 3 + 3) & ~3u)], " ",
+               *(float *)&w[6 + ((pso->mesh_max_primitives * 3 + 3) & ~3u)], " ",
+               *(float *)&w[7 + ((pso->mesh_max_primitives * 3 + 3) & ~3u)]);
+        }
+      }
+    }
+    static_cast<RenderEncoderData *>(allocator_->encoder_current)->has_work = true;
+    if (active_occlusion_.active && active_occlusion_.in_render_pass)
+      active_occlusion_.has_draw = true;
+    if (active_stats_.active && active_stats_.vis_in_render_pass)
+      active_stats_.has_draw = true;
+
+    auto barrier = [&](WMTRenderStages before, WMTRenderStages after) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
+      cmd.type = WMTRenderCommandMemoryBarrier;
+      cmd.scope = WMTBarrierScopeBuffers;
+      cmd.stages_before = before;
+      cmd.stages_after = after;
+    };
+    auto set_buffer = [&](WMTRenderCommandType type, obj_handle_t buffer, uint64_t offset, uint8_t index) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd.type = type;
+      cmd.buffer = buffer;
+      cmd.offset = offset;
+      cmd.index = index;
+    };
+    auto pass2_pso = pso->GetRenderPipelineVariant(topology_, pass_color_formats_);
+    constexpr uint8_t kArgsSlot = 28, kScratchSlot = 29;
+
+    for (uint64_t start = 0; start < groups; start += chunk) {
+      uint64_t count = std::min(chunk, groups - start);
+      auto [args_ptr, args_offset] = allocator_->AllocateGPUHeap(16, 16);
+      auto *args = reinterpret_cast<uint32_t *>(args_ptr);
+      args[0] = x;
+      args[1] = y;
+      args[2] = (uint32_t)start;
+      args[3] = 0;
+
+      auto &cmd_pso1 = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+      cmd_pso1.type = WMTRenderCommandSetPSO;
+      cmd_pso1.pso = pso->pso_mesh_pass.handle;
+      set_buffer(WMTRenderCommandSetObjectBuffer, allocator_->gpu_heap_buffer_, args_offset, kArgsSlot);
+      set_buffer(WMTRenderCommandSetObjectBuffer, device_->mesh_scratch.handle, 0, kScratchSlot);
+      auto &cmd_mesh = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
+      cmd_mesh.type = WMTRenderCommandDrawMeshThreadgroups;
+      cmd_mesh.threadgroup_per_grid = {count, 1, 1};
+      cmd_mesh.object_threadgroup_size = {pso->mesh_threads[0], pso->mesh_threads[1], pso->mesh_threads[2]};
+      cmd_mesh.mesh_threadgroup_size = {1, 1, 1};
+      barrier(WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh), WMTRenderStageVertex);
+
+      auto &cmd_pso2 = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+      cmd_pso2.type = WMTRenderCommandSetPSO;
+      cmd_pso2.pso = pass2_pso;
+      set_buffer(WMTRenderCommandSetVertexBuffer, device_->mesh_scratch.handle, 0, kScratchSlot);
+      auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+      cmd_draw.type = WMTRenderCommandDraw;
+      cmd_draw.primitive_type = WMTPrimitiveTypeTriangle;
+      cmd_draw.vertex_start = 0;
+      cmd_draw.vertex_count = count * pso->mesh_max_primitives * 3;
+      cmd_draw.instance_count = 1;
+      cmd_draw.base_instance = 0;
+      barrier(WMTRenderStageVertex, WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh));
+    }
   }
 
   /* ID3D12GraphicsCommandList7: DXMT orders all GPU work itself and ignores legacy

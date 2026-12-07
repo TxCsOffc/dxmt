@@ -173,6 +173,14 @@ struct GSState {
   uint32_t instance_count = 0;
 };
 
+struct MSState {
+  NumThreads num_threads;
+  uint32_t max_vertex_count = 0;
+  uint32_t max_primitive_count = 0;
+  uint32_t output_topology = 0; // 1 = line, 2 = triangle
+  uint32_t payload_size = 0;
+};
+
 struct DSState {
   uint32_t domain = 0;
   uint32_t input_control_point_count = 0;
@@ -196,6 +204,7 @@ struct Property {
     GSState gs_state;
     HSState hs_state;
     DSState ds_state;
+    MSState ms_state;
     uint32_t u32_val;
   };
 };

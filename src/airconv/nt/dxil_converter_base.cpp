@@ -713,6 +713,14 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
     auto RHS = operand(1);
     if (!RHS)
       return RHS.takeError();
+    if (Inst->getType()->isDoubleTy() && Inst->getOpcode() != llvm::Instruction::FRem) {
+      auto *Narrow = llvm::BinaryOperator::Create(
+          (llvm::Instruction::BinaryOps)Inst->getOpcode(), F64ToF32(*LHS), F64ToF32(*RHS)
+      );
+      CopyFastMathFlagsKeepNaNInf(Narrow, Inst);
+      ir.Insert(Narrow);
+      return F32ToF64(Narrow);
+    }
     auto *BinOp = llvm::BinaryOperator::Create((llvm::Instruction::BinaryOps)Inst->getOpcode(), *LHS, *RHS);
     if (llvm::isa<llvm::FPMathOperator>(BinOp))
       CopyFastMathFlagsKeepNaNInf(BinOp, Inst);
@@ -723,6 +731,10 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
     auto Value = operand(0);
     if (!Value)
       return Value.takeError();
+    if (Inst->getType()->isDoubleTy()) {
+      auto *Bits = ir.CreateBitCast(*Value, ir.getInt64Ty());
+      return ir.CreateBitCast(ir.CreateXor(Bits, ir.getInt64(0x8000000000000000ull)), ir.getDoubleTy());
+    }
     auto *UnOp = llvm::UnaryOperator::Create((llvm::Instruction::UnaryOps)Inst->getOpcode(), *Value);
     if (llvm::isa<llvm::FPMathOperator>(UnOp))
       CopyFastMathFlagsKeepNaNInf(UnOp, Inst);
@@ -737,6 +749,10 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
     auto RHS = operand(1);
     if (!RHS)
       return RHS.takeError();
+    if (Inst->getOpcode() == llvm::Instruction::FCmp && Inst->getOperand(0)->getType()->isDoubleTy()) {
+      LHS = F64ToF32(*LHS);
+      RHS = F64ToF32(*RHS);
+    }
     auto *Cmp = llvm::CmpInst::Create(
         (llvm::Instruction::OtherOps)Inst->getOpcode(), llvm::cast<llvm::CmpInst>(Inst)->getPredicate(), *LHS, *RHS
     );
@@ -804,6 +820,38 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
     auto Value = operand(0);
     if (!Value)
       return Value.takeError();
+    {
+      // 64-bit float conversions go through the 32-bit emulation (see F64ToF32).
+      auto Op = (llvm::Instruction::CastOps)Inst->getOpcode();
+      auto *SrcTy = Inst->getOperand(0)->getType();
+      auto *DstTy = Inst->getType();
+      auto *DstMapped = MapType(DstTy);
+      auto Insert = [&](llvm::Instruction::CastOps O, llvm::Value *V, llvm::Type *T) -> llvm::Value * {
+        if (V->getType() == T)
+          return V;
+        auto *C = llvm::CastInst::Create(O, V, T);
+        ir.Insert(C);
+        return C;
+      };
+      if (SrcTy->isDoubleTy() && (Op == llvm::Instruction::FPTrunc || Op == llvm::Instruction::FPToUI ||
+                                  Op == llvm::Instruction::FPToSI)) {
+        auto *Narrow = F64ToF32(*Value);
+        if (Op == llvm::Instruction::FPTrunc)
+          return Insert(llvm::Instruction::FPTrunc, Narrow, DstMapped);
+        return Insert(Op, Narrow, DstMapped);
+      }
+      if (DstTy->isDoubleTy() && (Op == llvm::Instruction::FPExt || Op == llvm::Instruction::UIToFP ||
+                                  Op == llvm::Instruction::SIToFP)) {
+        llvm::Value *AsFloat = *Value;
+        if (Op == llvm::Instruction::FPExt) {
+          if (!AsFloat->getType()->isFloatTy())
+            AsFloat = Insert(llvm::Instruction::FPExt, AsFloat, ir.getFloatTy());
+        } else {
+          AsFloat = Insert(Op, AsFloat, ir.getFloatTy());
+        }
+        return F32ToF64(AsFloat);
+      }
+    }
     auto *Cast =
         llvm::CastInst::Create((llvm::Instruction::CastOps)Inst->getOpcode(), *Value, MapType(Inst->getType()));
     ir.Insert(Cast);
@@ -950,6 +998,26 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
         OldAtomic->getOperation(), *Ptr, *Value, OldAtomic->getAlign(), OldAtomic->getOrdering(),
         OldAtomic->getSyncScopeID()
     );
+  }
+  case llvm::Instruction::AtomicCmpXchg: {
+    // groupshared InterlockedCompareExchange: { old value, success }.
+    auto *OldCmpXchg = llvm::cast<llvm::AtomicCmpXchgInst>(Inst);
+    auto Ptr = operand(0);
+    if (!Ptr)
+      return Ptr.takeError();
+    auto Compare = operand(1);
+    if (!Compare)
+      return Compare.takeError();
+    auto New = operand(2);
+    if (!New)
+      return New.takeError();
+    auto *CmpXchg = ir.CreateAtomicCmpXchg(
+        *Ptr, *Compare, *New, OldCmpXchg->getAlign(), OldCmpXchg->getSuccessOrdering(),
+        OldCmpXchg->getFailureOrdering(), OldCmpXchg->getSyncScopeID()
+    );
+    CmpXchg->setWeak(OldCmpXchg->isWeak());
+    CmpXchg->setVolatile(OldCmpXchg->isVolatile());
+    return CmpXchg;
   }
   default:
     return unsupported(std::string("dxil: unsupported instruction: ") + Inst->getOpcodeName());
@@ -1107,6 +1175,8 @@ Converter::GetTextureSampleType(Texture::SampleType SampleType) {
   case Texture::sample_short:
   case Texture::sample_ushort:
     return ir.getInt16Ty();
+  case Texture::sample_ulong:
+    return ir.getInt64Ty();
   }
 }
 
@@ -1286,6 +1356,44 @@ Converter::EmitDxilOp(CallInst &Call) {
     return EmitLoadInput(Call);
   case kOpStoreOutput:
     return EmitStoreOutput(Call);
+  case kOpStoreVertexOutput: {
+    if (!ctx.resource.ms_vertex_slot)
+      return unsupported("dxil: storeVertexOutput outside of a mesh shader");
+    auto Vertex = Get(Call.getArgOperand(5));
+    if (!Vertex)
+      return Vertex.takeError();
+    // the vertex a thread writes is remembered; the outputs are copied to the mesh when the thread is done
+    ir.CreateStore(*Vertex, ctx.resource.ms_vertex_slot);
+    return EmitStoreOutput(Call);
+  }
+  case kOpSetMeshOutputCounts: {
+    if (!ctx.resource.ms_scratch)
+      return unsupported("dxil: setMeshOutputCounts outside of a mesh shader");
+    auto Primitives = Get(Call.getArgOperand(2));
+    if (!Primitives)
+      return Primitives.takeError();
+    // every thread passes the same value
+    ir.CreateStore(*Primitives, ir.CreateGEP(ir.getInt32Ty(), ctx.resource.ms_scratch, {ir.getInt32(0)}));
+    return (llvm::Value *)nullptr;
+  }
+  case kOpEmitIndices: {
+    llvm::Value *Operands[4];
+    for (unsigned i = 0; i < 4; i++) {
+      auto V = Get(Call.getArgOperand(1 + i));
+      if (!V)
+        return V.takeError();
+      Operands[i] = *V;
+    }
+    if (!ctx.resource.ms_scratch)
+      return unsupported("dxil: emitIndices outside of a mesh shader");
+    auto *Base = ir.CreateAdd(ir.CreateMul(Operands[0], ir.getInt32(3)), ir.getInt32(ctx.resource.ms_index_base));
+    for (unsigned i = 0; i < 3; i++)
+      ir.CreateStore(
+          Operands[1 + i],
+          ir.CreateGEP(ir.getInt32Ty(), ctx.resource.ms_scratch, {ir.CreateAdd(Base, ir.getInt32(i))})
+      );
+    return (llvm::Value *)nullptr;
+  }
   case kOpSample:
   case kOpSampleLevel:
   case kOpSampleBias:
@@ -1438,6 +1546,33 @@ Converter::EmitDxilOp(CallInst &Call) {
   case kOpEvalSampleIndex:
   case kOpEvalSnapped:
     return EmitEval(Call, OpId);
+  case kOpAttributeAtVertex:
+    return EmitAttributeAtVertex(Call);
+  case kOpMakeDouble: {
+    // asdouble(lo, hi): only the bits (Metal has no 64-bit float arithmetic).
+    auto Lo = Get(Call.getArgOperand(1));
+    if (!Lo)
+      return Lo.takeError();
+    auto Hi = Get(Call.getArgOperand(2));
+    if (!Hi)
+      return Hi.takeError();
+    auto *Pair = ir.CreateInsertElement(
+        ir.CreateInsertElement(PoisonValue::get(FixedVectorType::get(ir.getInt32Ty(), 2)), *Lo, (uint64_t)0), *Hi,
+        (uint64_t)1
+    );
+    return ir.CreateBitCast(Pair, MapType(Call.getType()));
+  }
+  case kOpSplitDouble: {
+    auto Value = Get(Call.getArgOperand(1));
+    if (!Value)
+      return Value.takeError();
+    auto *Pair = ir.CreateBitCast(*Value, FixedVectorType::get(ir.getInt32Ty(), 2));
+    auto *StructTy = MapType(Call.getType());
+    llvm::Value *Result = UndefValue::get(StructTy);
+    Result = ir.CreateInsertValue(Result, ir.CreateExtractElement(Pair, (uint64_t)0), {0});
+    Result = ir.CreateInsertValue(Result, ir.CreateExtractElement(Pair, (uint64_t)1), {1});
+    return Result;
+  }
   case kOpWaveAllTrue:
   case kOpWaveAnyTrue: {
     auto Expr = Get(Call.getOperand(1));
@@ -1447,6 +1582,8 @@ Converter::EmitDxilOp(CallInst &Call) {
   }
   case kOpWaveIsFirstLane:
     return air.CreateSIMDIsFirst();
+  case kOpIsHelperLane:
+    return air.CreateSIMDIsHelperThread();
   case kOpWaveActiveOp:
   case kOpWavePrefixOp: {
     auto Operand = Get(Call.getOperand(1));
@@ -1460,6 +1597,10 @@ Converter::EmitDxilOp(CallInst &Call) {
       return unsupported("dxil: invalid waveActiveOp sign");
     if (Operand.get()->getType()->getScalarType()->isIntegerTy(64))
       return EmitWaveArith64(*Operand, *Op, !*Sign, OpId == kOpWavePrefixOp);
+    if (Operand.get()->getType()->isDoubleTy() && *Op <= 3) /* sum, product, min, max of 64-bit floats: in 32 bits */
+      return F32ToF64(air.CreateSIMDOp(
+          (AIRBuilder::SIMDOp)(AIRBuilder::simd_sum + *Op), F64ToF32(*Operand), false, OpId == kOpWavePrefixOp
+      ));
     return air.CreateSIMDOp(
         (AIRBuilder::SIMDOp)(AIRBuilder::simd_sum + *Op), *Operand, !*Sign, OpId == kOpWavePrefixOp
     );
@@ -1662,6 +1803,21 @@ Converter::EmitCbufferLoadLegacy(CallInst &Call) {
 
 llvm::Expected<llvm::Value *>
 Converter::EmitThreadId(CallInst &Call, ThreadBuiltin Kind) {
+  if (ctx.resource.ms_group_id) { // mesh shader: the ids are arguments of the function
+    if (Kind == ThreadBuiltin::kLocalLinearId)
+      return ctx.resource.ms_local_linear_id;
+    auto component = asU32(Call.getArgOperand(1));
+    if (!component || *component > 2)
+      return unsupported("dxil: invalid thread id component");
+    switch (Kind) {
+    case ThreadBuiltin::kGroupId:
+      return ir.CreateExtractElement(ctx.resource.ms_group_id, (uint64_t)*component);
+    case ThreadBuiltin::kLocalId:
+      return ir.CreateExtractElement(ctx.resource.ms_local_id, (uint64_t)*component);
+    default:
+      return unsupported("dxil: global thread id in a mesh shader");
+    }
+  }
   if (Kind == ThreadBuiltin::kLocalLinearId)
     return air.CreateGetLocalLinearID();
   auto component = asU32(Call.getArgOperand(1));
@@ -2442,6 +2598,16 @@ Converter::EmitLoadInput(const CallInst &Call) {
   const auto &signature = entry.inputs[*Element];
   if (signature.semantic_kind == SemanticKind::ShadingRate) {
     return Constant::getNullValue(MapType(Call.getType()));
+  }
+  if (signature.semantic_kind == SemanticKind::Barycentrics) {
+    if (!ctx.resource.barycentric_arg)
+      return unsupported("dxil: barycentric coordinates are not available");
+    if (*Component > 2)
+      return unsupported("dxil: barycentric component out of range");
+    llvm::Value *Weight = ir.CreateExtractElement(ctx.resource.barycentric_arg, ir.getInt32(*Component));
+    if (Call.getType()->isHalfTy())
+      return ir.CreateFPTrunc(Weight, Call.getType());
+    return Weight;
   }
   if (signature.start_row < 0 || signature.start_col < 0)
     return unsupported("dxil: input signature element is not mapped");
@@ -3333,7 +3499,13 @@ Converter::EmitAtomicRMW(const CallInst &Call) {
     Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
   }
   auto *TyVector = FixedVectorType::get(GetTextureSampleType(Texture->SampleType), 4);
-  auto *Value = ir.CreateInsertElement(PoisonValue::get(TyVector), *NewValue, 0ull);
+  // The unused lanes of a 64-bit texture atomic's value are zeros, as Apple's own compiler writes the call:
+  // with poison there Apple's backend (MTLCompilerService) crashes in llvm::TypeFinder on the pipeline.
+  auto *Value = ir.CreateInsertElement(
+      Texture->SampleType == Texture::sample_ulong ? (llvm::Value *)Constant::getNullValue(TyVector)
+                                                   : (llvm::Value *)PoisonValue::get(TyVector),
+      *NewValue, 0ull
+  );
   if (Texture->GlobalCoherent)
     EmitCoherentAtomicFence();
   auto Result = air.CreateAtomicRMW(MakeTexture(*Texture), Texture->ResourceHandle, BinOp, Position, Value, Slice);
@@ -3829,6 +4001,71 @@ Converter::EmitLoadPatchConstant(const CallInst &Call) {
 }
 
 llvm::Expected<llvm::Value *>
+Converter::EmitAttributeAtVertex(const CallInst &Call) {
+  // dx.op.attributeAtVertex(inputSigId, row, col, vertexID): the attribute as
+  // the triangle's vertex vertexID (0..2) wrote it, from its vertex_value.
+  auto Element = asU32(Call.getArgOperand(1));
+  auto Row = asU32(Call.getArgOperand(2));
+  auto Component = asU32(Call.getArgOperand(3));
+  if (!Element || !Row || !Component)
+    return unsupported("dxil: non-constant attributeAtVertex index");
+  if (*Element >= entry.inputs.size())
+    return unsupported("dxil: attributeAtVertex element index out of range");
+  const auto &signature = entry.inputs[*Element];
+  if (signature.start_row < 0 || signature.start_col < 0)
+    return unsupported("dxil: attributeAtVertex signature element is not mapped");
+  uint32_t Reg = (uint32_t)signature.start_row + *Row;
+  uint32_t Lane = (uint32_t)signature.start_col + *Component;
+  if (Lane > 3)
+    return unsupported("dxil: attributeAtVertex component out of range");
+  auto iter = ctx.resource.vertex_value_map.find(Reg);
+  if (iter == ctx.resource.vertex_value_map.end())
+    return unsupported("dxil: no per-vertex value for attributeAtVertex");
+  auto &[ArgIndex, TypeName] = iter->second;
+  auto Vertex = Get(Call.getArgOperand(4));
+  if (!Vertex)
+    return Vertex.takeError();
+  auto *Index = ir.CreateZExtOrTrunc(*Vertex, ir.getInt32Ty());
+  auto *VertexValue = ctx.function->getArg(ArgIndex);
+  llvm::Value *Value = nullptr;
+  if (auto *C = dyn_cast<ConstantInt>(Index)) {
+    if (C->getZExtValue() > 2)
+      return unsupported("dxil: attributeAtVertex vertex out of range");
+    Value = air.CreateGetVertexValue(VertexValue, Index, TypeName);
+  } else {
+    // A vertex chosen at run time: read all three and pick.
+    auto *V0 = air.CreateGetVertexValue(VertexValue, ir.getInt32(0), TypeName);
+    auto *V1 = air.CreateGetVertexValue(VertexValue, ir.getInt32(1), TypeName);
+    auto *V2 = air.CreateGetVertexValue(VertexValue, ir.getInt32(2), TypeName);
+    if (V0 && V1 && V2)
+      Value = ir.CreateSelect(
+          ir.CreateICmpEQ(Index, ir.getInt32(0)), V0, ir.CreateSelect(ir.CreateICmpEQ(Index, ir.getInt32(1)), V1, V2)
+      );
+  }
+  if (!Value)
+    return unsupported("dxil: unsupported attributeAtVertex type " + TypeName);
+  if (auto *Vec = dyn_cast<FixedVectorType>(Value->getType())) {
+    if (Lane >= Vec->getNumElements())
+      return unsupported("dxil: attributeAtVertex component beyond the declared width");
+    Value = ir.CreateExtractElement(Value, Lane);
+  } else if (Lane != 0) {
+    return unsupported("dxil: attributeAtVertex component beyond the declared width");
+  }
+  auto *Want = MapType(Call.getType());
+  if (Value->getType() == Want)
+    return Value;
+  if (Value->getType()->getPrimitiveSizeInBits() == Want->getPrimitiveSizeInBits())
+    return ir.CreateBitCast(Value, Want);
+  if (Value->getType()->isFloatTy() && Want->isHalfTy())
+    return ir.CreateFPTrunc(Value, Want);
+  if (Value->getType()->isHalfTy() && Want->isFloatTy())
+    return ir.CreateFPExt(Value, Want);
+  if (Value->getType()->isIntegerTy() && Want->isIntegerTy())
+    return ir.CreateZExtOrTrunc(Value, Want);
+  return unsupported("dxil: attributeAtVertex type mismatch");
+}
+
+llvm::Expected<llvm::Value *>
 Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
   auto Element = asU32(Call.getArgOperand(1));
   auto Row = asU32(Call.getArgOperand(2));
@@ -3891,6 +4128,56 @@ Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
   return unsupported("dxil: unsupported eval type");
 }
 
+
+llvm::Value *
+Converter::F64ToF32(llvm::Value *D) {
+  using namespace llvm;
+  auto *F32 = ir.getFloatTy();
+  if (auto *C = dyn_cast<ConstantFP>(D))
+    return ConstantFP::get(F32, (float)C->getValueAPF().convertToDouble());
+  auto *I32 = ir.getInt32Ty();
+  auto *Pair = ir.CreateBitCast(D, FixedVectorType::get(I32, 2));
+  auto *Lo = ir.CreateExtractElement(Pair, (uint64_t)0);
+  auto *Hi = ir.CreateExtractElement(Pair, (uint64_t)1);
+  auto *Sign = ir.CreateAnd(Hi, ir.getInt32(0x80000000u));
+  auto *E = ir.CreateAnd(ir.CreateLShr(Hi, 20), ir.getInt32(0x7ff));
+  auto *M23 = ir.CreateOr(ir.CreateShl(ir.CreateAnd(Hi, ir.getInt32(0xfffff)), 3), ir.CreateLShr(Lo, 29));
+  auto *Round = ir.CreateAnd(ir.CreateLShr(Lo, 28), ir.getInt32(1));
+  auto *E32 = ir.CreateSub(E, ir.getInt32(896));
+  auto *Normal = ir.CreateOr(Sign, ir.CreateAdd(ir.CreateOr(ir.CreateShl(E32, 23), M23), Round));
+  auto *Inf = ir.CreateOr(Sign, ir.getInt32(0x7f800000u));
+  auto *HasMant = ir.CreateICmpNE(ir.CreateOr(ir.CreateAnd(Hi, ir.getInt32(0xfffff)), Lo), ir.getInt32(0));
+  auto *Special = ir.CreateSelect(HasMant, ir.CreateOr(Sign, ir.getInt32(0x7fc00000u)), Inf);
+  llvm::Value *R = Normal;
+  R = ir.CreateSelect(ir.CreateICmpSLE(E32, ir.getInt32(0)), Sign, R);
+  R = ir.CreateSelect(ir.CreateICmpSGE(E32, ir.getInt32(255)), Inf, R);
+  R = ir.CreateSelect(ir.CreateICmpEQ(E, ir.getInt32(0x7ff)), Special, R);
+  R = ir.CreateSelect(ir.CreateICmpEQ(E, ir.getInt32(0)), Sign, R);
+  return ir.CreateBitCast(R, F32);
+}
+
+llvm::Value *
+Converter::F32ToF64(llvm::Value *F) {
+  using namespace llvm;
+  auto *I32 = ir.getInt32Ty();
+  auto *B = ir.CreateBitCast(F, I32);
+  auto *Sign = ir.CreateAnd(B, ir.getInt32(0x80000000u));
+  auto *E = ir.CreateAnd(ir.CreateLShr(B, 23), ir.getInt32(0xff));
+  auto *M = ir.CreateAnd(B, ir.getInt32(0x7fffff));
+  auto *Hi = ir.CreateOr(ir.CreateOr(Sign, ir.CreateShl(ir.CreateAdd(E, ir.getInt32(896)), 20)), ir.CreateLShr(M, 3));
+  auto *Lo = ir.CreateShl(ir.CreateAnd(M, ir.getInt32(7)), 29);
+  auto *Quiet = ir.CreateSelect(ir.CreateICmpNE(M, ir.getInt32(0)), ir.getInt32(0x00080000u), ir.getInt32(0));
+  auto *HiInf = ir.CreateOr(ir.CreateOr(Sign, ir.getInt32(0x7ff00000u)), ir.CreateOr(ir.CreateLShr(M, 3), Quiet));
+  llvm::Value *H = ir.CreateSelect(ir.CreateICmpEQ(E, ir.getInt32(255)), HiInf, Hi);
+  llvm::Value *L = Lo;
+  auto *Zero = ir.CreateICmpEQ(E, ir.getInt32(0));
+  H = ir.CreateSelect(Zero, Sign, H);
+  L = ir.CreateSelect(Zero, ir.getInt32(0), L);
+  llvm::Value *Pair = PoisonValue::get(FixedVectorType::get(I32, 2));
+  Pair = ir.CreateInsertElement(Pair, L, (uint64_t)0);
+  Pair = ir.CreateInsertElement(Pair, H, (uint64_t)1);
+  return ir.CreateBitCast(Pair, ir.getDoubleTy());
+}
 
 /* Metal's SIMD-group functions take 32-bit lanes at most: 64-bit values travel as pairs of 32-bit halves */
 llvm::Value *

@@ -48,6 +48,13 @@ public:
       for (SIZE_T i = 0; i < pDesc->CS.BytecodeLength; i++)
         h = (h * 0x100000001b3ull) ^ b[i];
       debug_hash = h;
+      if (auto dir = env::getEnvVar("DXMT_CS_DUMP"); !dir.empty()) {
+        auto path = str::format(dir, "cs_", std::hex, h, ".dxbc");
+        if (FILE *f = fopen(path.c_str(), "wb")) {
+          fwrite(b, 1, pDesc->CS.BytecodeLength, f);
+          fclose(f);
+        }
+      }
     }
 
     SM50Shader shader_cs;
@@ -89,7 +96,7 @@ public:
     /* debug: DXMT_AIR_DUMP=C:\dir\ saves every compiled compute metallib */
     if (static std::string dump_dir = env::getEnvVar("DXMT_AIR_DUMP"); !dump_dir.empty()) {
       static std::atomic<uint32_t> n{0};
-      auto path = str::format(dump_dir, "cs", n.fetch_add(1), ".metallib");
+      auto path = str::format(dump_dir, "cs", n.fetch_add(1), "_", std::hex, debug_hash, ".metallib");
       if (FILE *f = fopen(path.c_str(), "wb")) {
         fwrite(cs_bitcode_compiled.Data, 1, cs_bitcode_compiled.Size, f);
         fclose(f);

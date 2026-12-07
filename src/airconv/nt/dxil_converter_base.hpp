@@ -84,6 +84,11 @@ public:
   /* free the intersection queries allocated by this function before each return */
   void FinalizeRayQueries(llvm::BasicBlock *return_bb);
   bool IsLibraryResourcePointer(const llvm::Value *Ptr) const;
+  /* Metal has no 64-bit float arithmetic (Apple's backend crashes on `fadd double`): a double travels as its bits,
+     and the arithmetic the title's shaders use on it (add, sub, mul, div, compare, conversions, wave sum/min/max)
+     is done in 32-bit float: the value narrowed (round to nearest, denormals flushed), widened back exactly. */
+  llvm::Value *F64ToF32(llvm::Value *D);
+  llvm::Value *F32ToF64(llvm::Value *F);
   llvm::Value *Split64(llvm::Value *V);
   llvm::Value *Join64(llvm::Value *V, llvm::Type *Orig);
   llvm::Value *EmitWaveArith64(llvm::Value *V, uint32_t Op, bool Signed, bool Prefix);
@@ -177,6 +182,7 @@ private:
   llvm::Expected<llvm::Value *> EmitLoadOutputControlPoint(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitLoadPatchConstant(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitEval(const llvm::CallInst &Call, uint32_t OpId);
+  llvm::Expected<llvm::Value *> EmitAttributeAtVertex(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitWaveActiveAllEqual(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitMSAD(const llvm::CallInst &Call);
   llvm::Expected<llvm::Value *> EmitBitfieldInsert(const llvm::CallInst &Call);

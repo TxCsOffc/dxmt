@@ -636,11 +636,16 @@ auto FunctionSignatureBuilder::CreateFunction(
         [&](const InputFragmentStageIn &frag_in) -> llvm::Type * {
           metadata_field.string("air.fragment_input")
             ->string(std::string("user(") + frag_in.user + ")");
-          insert_inteterpolation(metadata_field, frag_in.interpolation, frag_in.pull_mode);
+          if (frag_in.vertex_value)
+            metadata_field.string("air.vertex_value");
+          else
+            insert_inteterpolation(metadata_field, frag_in.interpolation, frag_in.pull_mode);
           metadata_field.string("air.arg_type_name")
             ->string(get_name(frag_in.type))
             ->string("air.arg_name")
             ->string(frag_in.user);
+          if (frag_in.vertex_value)
+            return getOrCreateStructType("struct._vertex_value_t", context)->getPointerTo(1);
           if (frag_in.pull_mode)
             return getOrCreateStructType("struct._interpolant_t", context)->getPointerTo(1);
           return get_llvm_type(frag_in.type, context);
@@ -682,6 +687,15 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("air.arg_name")
             ->string("mtl_frontface");
           return msl_bool.get_llvm_type(context);
+        },
+        [&](const InputBarycentricCoord &barycentric) {
+          metadata_field.string("air.barycentric_coord");
+          insert_inteterpolation(metadata_field, barycentric.interpolation, false);
+          metadata_field.string("air.arg_type_name")
+            ->string("float3") // HARDCODED
+            ->string("air.arg_name")
+            ->string("mtl_barycentric_coord");
+          return msl_float3.get_llvm_type(context);
         },
         [&](const InputSampleIndex &) {
           metadata_field.string("air.sample_id")

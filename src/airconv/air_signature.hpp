@@ -509,6 +509,7 @@ struct InputFragmentStageIn {
   MSLScalerOrVectorType type;
   Interpolation interpolation;
   bool pull_mode;
+  bool vertex_value = false;
 };
 
 struct InputVertexID {};
@@ -522,6 +523,10 @@ struct InputPrimitiveID {};
 struct InputFrontFacing {};
 struct InputInputCoverage {};
 struct InputSampleIndex {};
+
+struct InputBarycentricCoord {
+  Interpolation interpolation;
+};
 
 struct InputPayload {
   uint32_t size;
@@ -606,7 +611,7 @@ using FunctionInput = template_concat_t<
     InputVertexStageIn,
     /* fragment */
     InputPrimitiveID, InputViewportArrayIndex, InputRenderTargetArrayIndex,
-    InputFrontFacing, InputPosition, InputSampleIndex, //
+    InputFrontFacing, InputPosition, InputSampleIndex, InputBarycentricCoord, //
     InputFragmentStageIn, InputInputCoverage,
     /* object & mesh */
     InputPayload, InputMeshGridProperties, InputMesh,
@@ -706,6 +711,8 @@ to_air_sample_type(dxmt::shader::common::ScalerDataType type, bool use_depth = f
     return SampleType::sample_short;
   case ScalerDataType::UShort:
     return SampleType::sample_ushort;
+  case ScalerDataType::ULong:
+    return SampleType::sample_ulong;
   default:
     return SampleType::sample_float;
   }
@@ -726,6 +733,8 @@ to_air_scaler_type(dxmt::shader::common::ScalerDataType type) {
     return msl_short;
   case shader::common::ScalerDataType::UShort:
     return msl_ushort;
+  case shader::common::ScalerDataType::ULong:
+    return msl_ulong;
   case shader::common::ScalerDataType::Double:
     assert(0 && "");
     break;

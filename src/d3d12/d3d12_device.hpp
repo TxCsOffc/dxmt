@@ -207,6 +207,12 @@ public:
   float depth_bias_clamp;
   uint32_t forced_sample_count;
   bool is_geometry = 0;
+  /* D3D12 mesh shader pipeline (no amplification stage): DispatchMesh draws it */
+  bool is_mesh = 0;
+  uint32_t mesh_threads[3] = {1, 1, 1};
+  uint32_t mesh_group_stride = 0;     /* uints of scratch per group */
+  uint32_t mesh_max_primitives = 0;
+  WMT::Reference<WMT::RenderPipelineState> pso_mesh_pass; /* pass 1: runs the mesh shader into the scratch buffer */
   /* Metal refused the pipeline with indirect command buffer support (a fragment shader with rasterizer ordered
      views): it exists without, so ExecuteIndirect cannot execute it from an indirect command buffer */
   bool no_indirect_commands = false;
@@ -350,6 +356,11 @@ public:
 
   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
   WMT::Reference<WMT::Function> empty_fragment_function;
+  /* scratch buffer the mesh shader pipelines write their outputs to (DispatchMesh) */
+  dxmt::mutex mesh_scratch_lock;
+  WMT::Reference<WMT::Buffer> mesh_scratch;
+  uint64_t mesh_scratch_size = 0;
+  void *mesh_scratch_cpu = nullptr;
   /* depth bounds test emulation for PSOs without a pixel shader: [0] single-sampled, [1] multisampled */
   WMT::Reference<WMT::Function> depth_bounds_fragment_function[2];
 
@@ -458,7 +469,7 @@ CreateCommandSignature(
 HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
-    bool DepthBoundsTestEnable = false
+    bool DepthBoundsTestEnable = false, const D3D12_SHADER_BYTECODE *pMS = nullptr
 );
 
 HRESULT

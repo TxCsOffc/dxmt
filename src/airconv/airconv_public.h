@@ -124,6 +124,9 @@ struct MTL_SHADER_REFLECTION {
   uint32_t NumOutputElement;
   uint32_t ThreadsPerPatch;
   uint32_t ArgumentTableQwords;
+  /* D3D12 mesh shader: uints of scratch per group, primitives per group */
+  uint32_t MeshGroupStride;
+  uint32_t MeshMaxPrimitives;
 };
 
 #if defined(__LP64__) || defined(_WIN64)

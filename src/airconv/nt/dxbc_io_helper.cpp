@@ -123,7 +123,19 @@ IOHelper::StoreAtVec4ArrayMasked(llvm::Value *array, llvm::Value *index, llvm::V
 
 llvm::Error
 IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component) {
-  llvm::Value *arg = function->getArg(with_fnarg_at);
+  return StoreInput(function->getArg(with_fnarg_at), to_reg, mask, fix_w_component);
+}
+
+llvm::Error
+IOHelper::InitializeVertexValueInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, const std::string &type_name) {
+  auto *value = air.CreateGetVertexValue(function->getArg(with_fnarg_at), ir.getInt32(0), type_name);
+  if (!value)
+    return llvm::make_error<UnsupportedFeature>("unsupported per-vertex input type " + type_name);
+  return StoreInput(value, to_reg, mask);
+}
+
+llvm::Error
+IOHelper::StoreInput(llvm::Value *arg, uint32_t to_reg, uint32_t mask, bool fix_w_component) {
 
   auto ToInt32 = [this](llvm::Value *Value) -> llvm::Expected<llvm::Value *> {
     if (Value->getType()->getScalarType() == types._int)
@@ -310,6 +322,9 @@ IOHelper::InitializeInputAttribute(shader::common::InputAttribute value, uint32_
     break;
   case shader::common::InputAttribute::SampleIndex:
     io.sample_index_arg = arg;
+    break;
+  case shader::common::InputAttribute::BarycentricCoord:
+    io.barycentric_arg = arg;
     break;
   default:
     return llvm::make_error<UnsupportedFeature>("unhandled input system value");

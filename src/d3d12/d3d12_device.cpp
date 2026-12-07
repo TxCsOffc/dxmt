@@ -31,6 +31,10 @@
 #include "thread.hpp"
 #include <set>
 #include <cstring>
+#include <atomic>
+#include <cstdio>
+#include "util_env.hpp"
+#include "util_string.hpp"
 #include <map>
 #include <unordered_map>
 #include <utility>
@@ -575,7 +579,8 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
       /* DXR 1.1: inline RayQuery and state objects, on Metal ray tracing (visible function tables) */
       out->RaytracingTier =
-          GetMTLDevice().supportsRaytracing() ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+          (GetMTLDevice().supportsRaytracing() && env::getEnvVar("DXMT_NO_RT") != "1") ? D3D12_RAYTRACING_TIER_1_1
+                                                                                          : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS6: {
@@ -593,7 +598,8 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7))
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7 *>(pFeatureData);
-      out->MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+      out->MeshShaderTier = env::getEnvVar("DXMT_MESH") == "1" ? D3D12_MESH_SHADER_TIER_1
+                                                                  : D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
       out->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
       return S_OK;
     }
@@ -1636,6 +1642,7 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
 
     uint32_t defined_type = 0;
     bool depth_bounds_test = false;
+    D3D12_SHADER_BYTECODE desc_ms{};
 
     while (stream_start < stream_end) {
       if (stream_start + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) > stream_end) {
@@ -1798,7 +1805,16 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: {
         GET_STREAM_DATA(D3D12_SHADER_BYTECODE);
         if (subobject->data.pShaderBytecode) {
-          ERR("CreatePipelineState: unsupported AS");
+          /* debug: DXMT_AIR_DUMP=C:\\dir\\ saves the DXIL of every mesh / amplification shader */
+          if (auto dump_dir = env::getEnvVar("DXMT_AIR_DUMP"); !dump_dir.empty()) {
+            static std::atomic<uint32_t> n{0};
+            auto path = str::format(dump_dir, "as_", n.fetch_add(1), ".dxil");
+            if (FILE *f = fopen(path.c_str(), "wb")) {
+              fwrite(subobject->data.pShaderBytecode, 1, subobject->data.BytecodeLength, f);
+              fclose(f);
+            }
+          }
+          ERR("CreatePipelineState: amplification shaders are not supported");
           return E_NOTIMPL;
         }
         break;
@@ -1806,8 +1822,16 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: {
         GET_STREAM_DATA(D3D12_SHADER_BYTECODE);
         if (subobject->data.pShaderBytecode) {
-          ERR("CreatePipelineState: unsupported MS");
-          return E_NOTIMPL;
+          /* debug: DXMT_AIR_DUMP=C:\\dir\\ saves the DXIL of every mesh / amplification shader */
+          if (auto dump_dir = env::getEnvVar("DXMT_MS_DUMP"); !dump_dir.empty()) {
+            static std::atomic<uint32_t> n{0};
+            auto path = str::format(dump_dir, "ms_", n.fetch_add(1), ".dxil");
+            if (FILE *f = fopen(path.c_str(), "wb")) {
+              fwrite(subobject->data.pShaderBytecode, 1, subobject->data.BytecodeLength, f);
+              fclose(f);
+            }
+          }
+          desc_ms = subobject->data;
         }
         break;
       }
@@ -1828,7 +1852,7 @@ fragment dxmt_depth_bounds_ms_out dxmt_depth_bounds_fragment_ms(float4 pos [[pos
       return CreateComputePipelineState(&desc_cs, riid, ppPipelineState);
     }
 
-    return dxmt::CreateGraphicsPipelineState(this, &desc_graphics, riid, ppPipelineState, depth_bounds_test);
+    return dxmt::CreateGraphicsPipelineState(this, &desc_graphics, riid, ppPipelineState, depth_bounds_test, &desc_ms);
   }
 
   HRESULT STDMETHODCALLTYPE

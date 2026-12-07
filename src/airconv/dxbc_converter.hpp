@@ -108,6 +108,8 @@ public:
   bool use_raytracing = false;
   std::vector<PhaseInfo> phases;
   uint32_t pull_mode_reg_mask = 0;
+  /* pixel inputs read per vertex (dx.op.attributeAtVertex), by element */
+  uint32_t vertex_value_reg_mask = 0;
 };
 
 Instruction readInstruction(
@@ -149,6 +151,8 @@ struct io_binding_map {
   std::unordered_map<uint32_t, std::pair<uint32_t, llvm::GlobalVariable *>>
     tgsm_map{};
   std::unordered_map<uint32_t, interpolant_descriptor> interpolant_map{};
+  /* register -> (function argument of its vertex_value, MSL type name) */
+  std::unordered_map<uint32_t, std::pair<uint32_t, std::string>> vertex_value_map{};
 
   register_file input{};
   register_file output{};
@@ -168,6 +172,8 @@ struct io_binding_map {
 
   // only dxil will access it
   llvm::Value *sample_index_arg = nullptr;
+  // float3 [[barycentric_coord]]; SV_Barycentrics (dxil only)
+  llvm::Value *barycentric_arg = nullptr;
 
   llvm::Value *domain = nullptr;
   llvm::Value *patch_id = nullptr;
@@ -175,6 +181,17 @@ struct io_binding_map {
   llvm::Value *thread_id_in_patch = nullptr;
 
   llvm::Value *gs_instance_id = nullptr;
+
+  // D3D12 mesh shader (dxil only): thread ids (uint3 / uint3 / uint), the index of the vertex the thread stored
+  llvm::Value *ms_group_id = nullptr;
+  llvm::Value *ms_local_id = nullptr;
+  llvm::Value *ms_local_linear_id = nullptr;
+  llvm::Value *ms_vertex_slot = nullptr;
+  // the group's record in the scratch buffer (uint*) and its layout: [count, ..][indices][vertices * regs * 4]
+  llvm::Value *ms_scratch = nullptr;
+  uint32_t ms_index_base = 0;
+  uint32_t ms_vertex_base = 0;
+  uint32_t ms_regs = 0;
 
   // special registers (output)
   llvm::AllocaInst *depth_output_reg = nullptr;
@@ -269,6 +286,7 @@ struct SignatureContext {
   bool disable_depth_output;
   bool skip_vertex_output;
   uint32_t pull_mode_reg_mask;
+  uint32_t vertex_value_reg_mask;
   uint32_t unorm_output_reg_mask;
   uint32_t pso_sample_mask;
   /* exact width varyings (SM50_SHADER_VARYING_LINK), null without */
@@ -288,6 +306,7 @@ struct SignatureContext {
       disable_depth_output(false),
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
+      vertex_value_reg_mask(0),
       unorm_output_reg_mask(0),
       pso_sample_mask(0xffffffff),
       varying_link(nullptr) {
@@ -296,6 +315,9 @@ struct SignatureContext {
 };
 
 RegisterComponentType component_type_from_pixel_format(air::MTLPixelFormat format);
+
+/* D3D12 mesh shader (DXIL "ms"): no tokenized program type exists for it */
+constexpr microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE kMeshShaderType = (microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE)13;
 
 struct MeshOutputContext {
   llvm::Value *vertex_id;
@@ -397,6 +419,9 @@ public:
   uint32_t num_mesh_vertex_data = 0;
   microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY gs_output_topology = {};
   uint32_t gs_max_vertex_output = 0;
+  uint32_t ms_max_vertex_count = 0;
+  uint32_t ms_max_primitive_count = 0;
+  uint32_t ms_output_topology = 0;
   uint32_t gs_instance_count = 1;
   uint32_t ps_has_coverage_output = 0;
 
@@ -455,6 +480,7 @@ std::unique_ptr<BindingMap> setup_binding_rt_rootsig(
 );
 
 void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+void setup_metal_version_vertex_value(llvm::Module &module);
 
 void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
@@ -469,6 +495,22 @@ void setup_immediate_constant_buffer(
 llvm::Error convert_dxbc_geometry_shader(
   SM50ShaderInternal *pShaderInternal, const char *name,
   SM50ShaderInternal *pVertexStage, llvm::LLVMContext &context,
+  llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+);
+
+/* uints of scratch one group of a mesh shader uses: [primitive count, 3 pad][indices][vertex output registers] */
+inline uint32_t
+mesh_group_stride(const SM50ShaderInternal *s) {
+  return 4 + ((s->ms_max_primitive_count * 3 + 3) & ~3u) + s->ms_max_vertex_count * s->max_output_register * 4;
+}
+
+llvm::Error convert_dxil_mesh_vertex(
+  SM50ShaderInternal *pShaderInternal, const char *name, llvm::LLVMContext &context,
+  llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+);
+
+llvm::Error convert_dxil_mesh_shader(
+  SM50ShaderInternal *pShaderInternal, const char *name, llvm::LLVMContext &context,
   llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
 );
 

@@ -20,6 +20,7 @@
 #include "d3d12_debug_pso.hpp"
 #include "d3d12_pix.hpp"
 #include "d3d12_live.hpp"
+#include "d3d12_synctrace.hpp"
 #include <cstring>
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
@@ -29,6 +30,9 @@
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include <atomic>
+#include <thread>
+#include <chrono>
+#include <cstdio>
 #include <vector>
 #include <mutex>
 #include <functional>
@@ -37,6 +41,9 @@
 #include "d3d11_4.h"
 
 namespace dxmt {
+
+static const bool serial_compute = env::getEnvVar("DXMT_SERIAL_COMPUTE") == "1";
+
 
 constexpr auto kCommandQueueSize = 256u; /* early commits: a frame takes a dozen command buffers or more */
 
@@ -91,6 +98,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
      waiting thread signals after completion. */
   WMT::Reference<WMT::SharedEvent> timestamp_event_;
   uint64_t timestamp_event_value_ = 0;
+  WMT::Reference<WMT::SharedEvent> hold_event_, strict_event_;
+  uint64_t hold_value_ = 0, strict_value_ = 0;
   std::atomic_uint64_t completed_cmdbuf_seq_ = 0;
   WMT::Reference<WMT::Buffer> timestamp_dummy_buffer_;
 
@@ -354,6 +363,8 @@ public:
     fence_ = metal_device.newFence();
     sparse_sync_event_ = metal_device.newSharedEvent();
     timestamp_event_ = metal_device.newSharedEvent();
+    hold_event_ = metal_device.newSharedEvent();
+    strict_event_ = metal_device.newSharedEvent();
     {
       WMTBufferInfo info{};
       info.length = 256;
@@ -723,7 +734,23 @@ public:
     entries.reserve(Count);
     for (unsigned i = 0; i < Count; i++)
       entries.push_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->entry);
+    if (SyncTrace::get().active())
+      for (unsigned i = 0; i < Count; i++)
+        SyncTrace::get().line(str::format("queue ", (void *)this, " type ", uint32_t(desc_.Type), " Execute ", i, "/", Count,
+                                          ": ", DescribeEncoders(entries[i])));
     Submit([this, entries = std::move(entries)]() { EncodeCommandLists(entries); });
+  }
+
+  static std::string
+  DescribeEncoders(EncoderData *e) {
+    static const char names[] = "-cRBCrUFDtTA";
+    std::string out;
+    for (; e; e = e->next) {
+      out += names[uint32_t(e->type)];
+      if (e->label && e->type != EncoderType::Render)
+        out += str::format("(", e->label, ")");
+    }
+    return out;
   }
 
   void
@@ -789,6 +816,20 @@ public:
     QueryPerformanceCounter(&committed_at);
     const int64_t commit_ticks = int64_t(commit_ms * 1e-3 * qpc_frequency.QuadPart);
     uint32_t encoders_in_buffer = 0;
+    /* looking for an ordering problem, live.txt: commit_queue (1 direct, 2 compute, 4 copy), commit_after and
+       commit_before (bit n: encoder type n) limit where buffers are split, commit_hold 1 splits but lets the GPU start
+       only when all is encoded, commit_strict 1 orders the pieces with an event as well */
+    const uint32_t commit_queue = uint32_t(LiveConfig::get().value("commit_queue", 7.0f));
+    const uint32_t commit_after = uint32_t(LiveConfig::get().value("commit_after", 65535.0f));
+    const uint32_t commit_before = uint32_t(LiveConfig::get().value("commit_before", 65535.0f));
+    const bool commit_strict = LiveConfig::get().value("commit_strict", 0.0f) != 0.0f;
+    const bool commit_hold = LiveConfig::get().value("commit_hold", 0.0f) != 0.0f;
+    const uint32_t queue_bit = desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT ? 1 : desc_.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 2 : 4;
+    bool held = false;
+    if (commit_hold) {
+      held = true;
+      cmdbuf.encodeWaitForEvent(hold_event_, ++hold_value_);
+    }
     for (EncoderData *entry : entries) {
       EncoderData *current = entry;
       dbgstats::exec_lists++;
@@ -919,6 +960,7 @@ public:
             prepass.endEncoding();
           }
           WMT::RenderCommandEncoder encoder;
+          static const bool serial_compute = env::getEnvVar("DXMT_SERIAL_COMPUTE") == "1";
           if (data->end_timestamp_heap) {
             WMTSampleBufferAttachmentInfo attachment{};
             attachment.sample_buffer = data->end_timestamp_heap->TimestampSamples;
@@ -975,12 +1017,12 @@ public:
             attachment.sample_buffer = data->end_timestamp_heap->TimestampSamples;
             attachment.start_of_encoder_sample_index = ~0ull;
             attachment.end_of_encoder_sample_index = data->end_timestamp_index;
-            encoder = cmdbuf.computeCommandEncoderWithSampleBuffers(&attachment, 1, true);
+            encoder = cmdbuf.computeCommandEncoderWithSampleBuffers(&attachment, 1, !serial_compute);
             data->end_timestamp_heap->LastSampleSeq.store(scope.seq, std::memory_order_relaxed);
             dbgstats::timestamp_samples++;
           } else {
             /* concurrent: dispatches are ordered by the memory barriers that D3D12 barriers become */
-            encoder = cmdbuf.computeCommandEncoder(true);
+            encoder = cmdbuf.computeCommandEncoder(!serial_compute);
           }
           if (data->label)
             if (pass_labels)
@@ -1174,6 +1216,67 @@ public:
         }
         case EncoderType::TemporalUpscale: {
           auto data = static_cast<TemporalUpscaleEncoderData *>(current);
+          if (auto dump_dir = env::getEnvVar("DXMT_DLSS_DUMP"); !dump_dir.empty()) {
+            /* debug: with the file <dir>now.flag present, writes the upscaler's input to <dir>dlss_in_<n>.bin
+               (u32 width, height, pixel format, then the pixels) */
+            auto flag_path = dump_dir + "now.flag";
+            if (FILE *flag = fopen(flag_path.c_str(), "rb")) {
+              fclose(flag);
+              remove(flag_path.c_str());
+              static std::atomic<uint32_t> dump_index{0};
+              uint32_t index = dump_index.fetch_add(1);
+              auto dump_texture = [&](WMT::Texture src, const char *name) {
+                uint32_t w = src.width(), h = src.height(), fmt = (uint32_t)src.pixelFormat();
+                uint32_t bpp = fmt == WMTPixelFormatRGBA16Float ? 8 : 4;
+                WMTBufferInfo binfo{};
+                binfo.length = uint64_t(w) * h * bpp;
+                binfo.options = WMTResourceStorageModeShared;
+                auto dump_buffer = device_->GetMTLDevice().newBuffer(binfo);
+                if (!dump_buffer)
+                  return;
+                auto copy = cmdbuf.blitCommandEncoder();
+                copy.waitForFence(fence_);
+                wmtcmd_blit_nop head{};
+                head.type = WMTBlitCommandNop;
+                head.next.set(0);
+                wmtcmd_blit_copy_from_texture_to_buffer_withblitoption cmd{};
+                cmd.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+                cmd.next.set(0);
+                cmd.src = src.handle;
+                cmd.slice = 0;
+                cmd.level = 0;
+                cmd.options = fmt == WMTPixelFormatDepth32Float ? WMTBlitOptionDepthFromDepthStencil : WMTBlitOptionNone;
+                cmd.origin = {0, 0, 0};
+                cmd.size = {w, h, 1};
+                cmd.dst = dump_buffer.handle;
+                cmd.offset = 0;
+                cmd.bytes_per_row = w * bpp;
+                cmd.bytes_per_image = 0;
+                head.next.set(&cmd);
+                copy.encodeCommands(&head);
+                copy.updateFence(fence_);
+                copy.endEncoding();
+                auto path = str::format(dump_dir, name, index, ".bin");
+                void *mem = binfo.memory.ptr;
+                WMT::CommandBuffer waiting = cmdbuf;
+                std::thread([=]() mutable {
+                  while (waiting.status() < WMTCommandBufferStatusCompleted)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                  if (FILE *f = fopen(path.c_str(), "wb")) {
+                    uint32_t hdr[3] = {w, h, fmt};
+                    fwrite(hdr, 4, 3, f);
+                    fwrite(mem, 1, size_t(w) * h * bpp, f);
+                    fclose(f);
+                  }
+                  (void)dump_buffer;
+                }).detach();
+                WARN("DLSS dump queued: ", path, " format ", fmt);
+              };
+              dump_texture(data->input.texture(), "dlss_in_");
+              dump_texture(data->depth.texture(), "dlss_depth_");
+              dump_texture(data->motion.texture(), "dlss_mv_");
+            }
+          }
           auto begin = cmdbuf.blitCommandEncoder();
           if (pass_labels)
             begin.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
@@ -1196,15 +1299,25 @@ public:
           break;
         }
         }
+        const uint32_t done_type = uint32_t(current->type);
         current = current->next;
         /* not between a clear and the pass it becomes the load action of */
-        if (commit_ticks > 0 && current && current->type != EncoderType::Null && pending_clears.empty() &&
+        if (commit_ticks > 0 && current && (commit_queue & queue_bit) && (commit_after >> done_type & 1) &&
+            (commit_before >> uint32_t(current->type) & 1) && current->type != EncoderType::Null && pending_clears.empty() &&
             ++encoders_in_buffer >= 4) {
           LARGE_INTEGER now;
           QueryPerformanceCounter(&now);
           if (now.QuadPart - committed_at.QuadPart >= commit_ticks) {
+            if (held && inflight_cmdbuf_count_.load(std::memory_order_acquire) > kCommandQueueSize / 2) {
+              hold_event_.signalValue(hold_value_);
+              held = false;
+            }
+            if (commit_strict)
+              cmdbuf.encodeSignalEvent(strict_event_, ++strict_value_);
             scope.CommitAndContinue();
             cmdbuf = scope.inflight->cmdbuf;
+            if (commit_strict)
+              cmdbuf.encodeWaitForEvent(strict_event_, strict_value_);
             committed_at = now;
             encoders_in_buffer = 0;
           }
@@ -1212,6 +1325,8 @@ public:
       }
       flush_pending_clears();
     }
+    if (held)
+      hold_event_.signalValue(hold_value_);
   };
 
   /* queue-level PIX events label the command buffers submitted inside them */
@@ -1247,6 +1362,10 @@ public:
     /* translated now, in the order of the game's calls; the queues encode in any order (see Fence) */
     auto &fence_now = static_cast<MTLD3D12Fence *>(pFence)->fence;
     uint64_t metal_value = fence_now->prepareSignal(Value);
+    if (SyncTrace::get().active())
+      SyncTrace::get().line(str::format("queue ", (void *)this, " type ", uint32_t(desc_.Type), " Signal fence ",
+                                        (void *)fence_now.ptr(), " = ", Value, " metal ", metal_value, " (event at ",
+                                        fence_now->metalValue(), ")"));
     if (!metal_value)
       return S_OK;
     Submit([this, fence = fence_now, metal_value]() {
@@ -1266,6 +1385,10 @@ public:
   HRESULT STDMETHODCALLTYPE
   Wait(ID3D12Fence *pFence, UINT64 Value) {
     auto &fence_now = static_cast<MTLD3D12Fence *>(pFence)->fence;
+    if (SyncTrace::get().active())
+      SyncTrace::get().line(str::format("queue ", (void *)this, " type ", uint32_t(desc_.Type), " Wait   fence ",
+                                        (void *)fence_now.ptr(), " = ", Value, " metal ", fence_now->toMetal(Value),
+                                        " (event at ", fence_now->metalValue(), ")"));
     Submit([this, fence = fence_now, metal_value = fence_now->toMetal(Value)]() {
       auto scope = StartCommitting();
       fence->waitMetal(scope.inflight->cmdbuf, metal_value);
@@ -1344,6 +1467,7 @@ public:
       Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after,
       PresentStatistics *stats
   ) {
+    SyncTrace::get().frame();
     {
       /* one frame ahead at most: wait for the previous Present to have been encoded */
       std::unique_lock<dxmt::mutex> lock(submit_mutex_);

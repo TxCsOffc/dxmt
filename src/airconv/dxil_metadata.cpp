@@ -283,6 +283,21 @@ parse_property(EntryPropertyTag tag, MetadataReader r) {
     property.hs_state = *state;
     break;
   }
+  case EntryPropertyTag::MSState: {
+    auto threads = parse_num_threads(r.operand(0));
+    if (!threads)
+      return threads.takeError();
+    auto rest = r.slice(1, 4).asMappedTuple<uint32_t, uint32_t, uint32_t, uint32_t>(
+        [](uint32_t max_vertex_count, uint32_t max_primitive_count, uint32_t topology, uint32_t payload_size) {
+          return MSState{{}, max_vertex_count, max_primitive_count, topology, payload_size};
+        }
+    );
+    if (!rest)
+      return rest.takeError();
+    property.ms_state = *rest;
+    property.ms_state.num_threads = *threads;
+    break;
+  }
   case EntryPropertyTag::DSState: {
     auto state =
         r.slice(0, 2).asMappedTuple<uint32_t, uint32_t>([](uint32_t domain, uint32_t input_control_point_count) {
@@ -389,6 +404,7 @@ parse_entry_point(MetadataReader r) {
         case EntryPropertyTag::GSState:
         case EntryPropertyTag::HSState:
         case EntryPropertyTag::DSState:
+        case EntryPropertyTag::MSState:
         case EntryPropertyTag::ShaderKind:
           return property.takeError();
         default:

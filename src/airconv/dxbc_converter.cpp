@@ -194,6 +194,21 @@ void setup_temp_register(
   }
 }
 
+/* Per-vertex values (vertex_value<T>, air.get_vertex_value) are Metal 4. */
+void setup_metal_version_vertex_value(llvm::Module &module) {
+  using namespace llvm;
+  auto &context = module.getContext();
+  auto u32 = [&](uint32_t s) { return ConstantAsMetadata::get(ConstantInt::get(context, APInt{32, s, false})); };
+  if (auto *old = module.getNamedMetadata("air.version"))
+    module.eraseNamedMetadata(old);
+  if (auto *old = module.getNamedMetadata("air.language_version"))
+    module.eraseNamedMetadata(old);
+  module.getOrInsertNamedMetadata("air.version")->addOperand(MDTuple::get(context, {u32(2), u32(8), u32(0)}));
+  module.getOrInsertNamedMetadata("air.language_version")
+      ->addOperand(MDTuple::get(context, {MDString::get(context, "Metal"), u32(4), u32(0), u32(0)}));
+  module.setTargetTriple("air64_v28-apple-macosx26.0.0");
+}
+
 void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version) {
   using namespace llvm;
   auto &context = module.getContext();
@@ -354,6 +369,7 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.dual_source_blending = pso_dual_source_blending;
     sig_ctx.disable_depth_output = pso_disable_depth_output;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
+    sig_ctx.vertex_value_reg_mask = shader_info->vertex_value_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     sig_ctx.pso_sample_mask = pso_sample_mask;
     SM50_SHADER_VARYING_LINK_DATA *varying_link = nullptr;
@@ -480,6 +496,8 @@ llvm::Error convert_dxbc_pixel_shader(
   );
 
   setup_metal_version(module, metal_version);
+  if (shader_info->vertex_value_reg_mask)
+    setup_metal_version_vertex_value(module);
 
   resource_map.input.ptr_int4 =
     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
@@ -1705,7 +1723,15 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
 
-  if (auto err = dxmt::dxbc::convert_dxbc_vertex_for_geometry_shader(
+  if (pGeometryShader && ((dxbc::SM50ShaderInternal *)pGeometryShader)->shader_type == dxbc::kMeshShaderType) {
+    /* D3D12 mesh shader, pass 2: the vertex function that draws what pass 1 wrote */
+    if (auto err = dxmt::dxbc::convert_dxil_mesh_vertex(
+          (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName, context, *pModule, pVertexShaderArgs
+        )) {
+      errorOut << llvm::toString(std::move(err));
+      SM50_RETURN_ERROR(errorObj, ppError, 1);
+    }
+  } else if (auto err = dxmt::dxbc::convert_dxbc_vertex_for_geometry_shader(
         (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName,
         (dxbc::SM50ShaderInternal *)pGeometryShader, context, *pModule,
         pVertexShaderArgs
@@ -1768,7 +1794,15 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
 
-  if (!pGeometryShader) {
+  if (pGeometryShader && ((dxbc::SM50ShaderInternal *)pGeometryShader)->shader_type == dxbc::kMeshShaderType) {
+    /* D3D12 mesh shader: it comes through this entry point (a mesh function) */
+    if (auto err = dxmt::dxbc::convert_dxil_mesh_shader(
+          (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName, context, *pModule, pGeometryShaderArgs
+        )) {
+      errorOut << llvm::toString(std::move(err));
+      SM50_RETURN_ERROR(errorObj, ppError, 1);
+    }
+  } else if (!pGeometryShader) {
     if (auto err = dxmt::dxbc::convert_conservative_mesh_shader(
           (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, context, *pModule, pGeometryShaderArgs
         )) {

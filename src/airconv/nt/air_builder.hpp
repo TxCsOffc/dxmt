@@ -65,6 +65,7 @@ public:
     sample_half,
     sample_short,
     sample_ushort,
+    sample_ulong,
   };
 
   enum MemoryAccess {
@@ -284,6 +285,9 @@ public:
 
   CallInst *CreateSIMDIsFirst();
 
+  /* air.simd_is_helper_thread: true for a helper (non-visible) pixel lane; DXIL IsHelperLane */
+  CallInst *CreateSIMDIsHelperThread();
+
   enum SIMDOp {
     simd_sum,
     simd_product,
@@ -327,6 +331,10 @@ public:
   Value *CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective);
 
   Value *CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective);
+
+  /* Per-vertex values (Metal 4 vertex_value<T>): T named as in MSL
+     (float/half/int/uint, scalar or vector); nullptr for other types. */
+  Value *CreateGetVertexValue(Value *VertexValue, Value *VertexIndex, const std::string &TypeName);
 
   /* Object Shader */
 
@@ -659,6 +667,7 @@ protected:
       return Signedness::Signed;
     case Texture::sample_uint:
     case Texture::sample_ushort:
+    case Texture::sample_ulong:
       return Signedness::Unsigned;
     default:
       return Signedness::DontCare;

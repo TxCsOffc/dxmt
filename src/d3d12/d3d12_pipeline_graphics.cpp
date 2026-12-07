@@ -578,6 +578,7 @@ public:
     auto metal = device_->GetMTLDevice();
     WMT::Reference<WMT::Error> err;
     WMT::Reference<WMT::Function> vs_func, ps_func;
+    std::vector<uint8_t> dbg_vs_air, dbg_ps_air;
 
     SM50_SHADER_COMMON_DATA common;
     common.flags = {};
@@ -652,6 +653,7 @@ public:
       SM50_COMPILED_BITCODE vs_bitcode_compiled;
       SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
       DumpCompiledAIR("vs", debug_vs_hash, vs_bitcode_compiled);
+      dbg_vs_air.assign((const uint8_t *)vs_bitcode_compiled.Data, (const uint8_t *)vs_bitcode_compiled.Data + vs_bitcode_compiled.Size);
       auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
       auto vs_lib = metal.newLibrary(vs_data, err);
       if (!vs_lib) {
@@ -728,6 +730,7 @@ public:
       SM50_COMPILED_BITCODE ps_bitcode_compiled;
       SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
       DumpCompiledAIR("ps", debug_ps_hash, ps_bitcode_compiled);
+      dbg_ps_air.assign((const uint8_t *)ps_bitcode_compiled.Data, (const uint8_t *)ps_bitcode_compiled.Data + ps_bitcode_compiled.Size);
       auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
       auto ps_lib = metal.newLibrary(ps_data, err);
       if (!ps_lib) {
@@ -762,7 +765,22 @@ public:
         return Initialize(pDesc);
       }
       if (!pso) {
-        ERR("Failed to create PSO: ", err.description().getUTF8String());
+        ERR("Failed to create PSO: vs ", std::hex, debug_vs_hash, " ps ", debug_ps_hash, std::dec, ": ", err.description().getUTF8String());
+        {
+          /* debug: DXMT_FAIL_DUMP=C:\dir\ keeps the two stages' AIR of a pipeline Metal would not make */
+          static std::string fdir = env::getEnvVar("DXMT_FAIL_DUMP");
+          if (!fdir.empty()) {
+            auto put = [&](const char *st, uint64_t h, const std::vector<uint8_t> &d) {
+              if (d.empty()) return;
+              if (FILE *f = fopen(str::format(fdir, "fail_", st, "_", std::hex, h, ".metallib").c_str(), "wb")) {
+                fwrite(d.data(), 1, d.size(), f);
+                fclose(f);
+              }
+            };
+            put("vs", debug_vs_hash, dbg_vs_air);
+            put("ps", debug_ps_hash, dbg_ps_air);
+          }
+        }
         return E_FAIL;
       }
 
@@ -1238,6 +1256,242 @@ public:
   }
 };
 
+
+/* D3D12 mesh shader pipeline (no amplification stage). Metal's mesh outputs are limited to 32 KB, D3D12's are not,
+   so the pipeline is two Metal pipelines: pass 1 is a mesh pipeline without rasterization whose object function
+   runs the shader and writes the outputs to a scratch buffer; pass 2 is an ordinary vertex + pixel pipeline whose
+   vertex function reads the triangles back (see DispatchMesh). */
+class MTLD3D12MeshGraphicsPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
+public:
+  D3D12_SHADER_BYTECODE ms_bytecode = {};
+
+  MTLD3D12MeshGraphicsPipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {}
+
+  HRESULT
+  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) override {
+    debug_vs_hash = DebugShaderHash(ms_bytecode);
+    debug_ps_hash = DebugShaderHash(pDesc->PS);
+    if (pDesc->VS.pShaderBytecode || pDesc->GS.pShaderBytecode || pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode ||
+        pDesc->StreamOutput.NumEntries) {
+      ERR("CreatePipelineState: mesh pipeline with other geometry stages");
+      return E_INVALIDARG;
+    }
+
+    HRESULT hr;
+    SM50Shader shader_ms, shader_ps;
+    SM50Error sm50_err;
+    auto metal = device_->GetMTLDevice();
+    WMT::Reference<WMT::Error> err;
+    WMT::Reference<WMT::Function> object_func, mesh_func, vs_func, ps_func;
+    MTL_SHADER_REFLECTION ref_ms;
+
+    SM50_SHADER_COMMON_DATA common;
+    common.flags = {};
+    common.type = SM50_SHADER_COMMON;
+    common.metal_version = device_->GetShaderMetalVersion();
+    common.next = nullptr;
+
+    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+      return hr;
+    if (FAILED(hr = InitializeShader(ms_bytecode, &shader_ms, &ref_ms)))
+      return hr;
+    mesh_threads[0] = ref_ms.ThreadgroupSize[0];
+    mesh_threads[1] = ref_ms.ThreadgroupSize[1];
+    mesh_threads[2] = ref_ms.ThreadgroupSize[2];
+    mesh_group_stride = ref_ms.MeshGroupStride;
+    mesh_max_primitives = ref_ms.MeshMaxPrimitives;
+
+    /* user attributes as wide as the pixel shader reads them: pass 2 and the pixel shader get the table */
+    SM50_SHADER_VARYING_LINK_DATA vs_link, ps_link;
+    bool use_link = SM50GetVaryingLink(shader_ms, pDesc->PS.pShaderBytecode ? shader_ps : 0, &vs_link) == 0;
+    if (use_link)
+      ps_link = vs_link;
+
+    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ms;
+    rootsig_ms.type = SM50_SHADER_ROOT_SIGNATURE;
+    if (pDesc->pRootSignature) {
+      rootsig_ms.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig_ms.bytecode);
+    } else {
+      rootsig_ms.bytecode = ms_bytecode.pShaderBytecode;
+      rootsig_ms.bytecode_length = ms_bytecode.BytecodeLength;
+    }
+    rootsig_ms.next = &common;
+
+    {
+      /* pass 1: object function + the mesh function a mesh pipeline needs */
+      SM50ShaderBitcode bitcode;
+      if (SM50CompileGeometryPipelineGeometry(
+              nullptr, shader_ms, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig_ms, "ms_main", &bitcode, &sm50_err
+          )) {
+        ERR("Failed to compile mesh shader: ", SM50GetErrorMessageString(sm50_err));
+        return E_FAIL;
+      }
+      SM50_COMPILED_BITCODE compiled;
+      SM50GetCompiledBitcode(bitcode, &compiled);
+      DumpCompiledAIR("ms", debug_vs_hash, compiled);
+      auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+      auto lib = metal.newLibrary(data, err);
+      if (!lib) {
+        ERR("Failed to create ms library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
+      object_func = lib.newFunction("ms_main");
+    }
+    {
+      SM50ShaderBitcode bitcode;
+      if (SM50CompileGeometryPipelineGeometry(
+              nullptr, shader_ms, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig_ms, "ms_main_mesh", &bitcode,
+              &sm50_err
+          )) {
+        ERR("Failed to compile mesh shader dummy mesh: ", SM50GetErrorMessageString(sm50_err));
+        return E_FAIL;
+      }
+      SM50_COMPILED_BITCODE compiled;
+      SM50GetCompiledBitcode(bitcode, &compiled);
+      auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+      auto lib = metal.newLibrary(data, err);
+      if (!lib) {
+        ERR("Failed to create ms mesh library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
+      mesh_func = lib.newFunction("ms_main_mesh");
+    }
+    {
+      /* pass 2: the vertex function */
+      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig = rootsig_ms;
+      if (use_link) {
+        vs_link.next = &common;
+        rootsig.next = &vs_link;
+      }
+      SM50ShaderBitcode bitcode;
+      if (SM50CompileGeometryPipelineVertex(
+              nullptr, shader_ms, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "ms_vs_main", &bitcode, &sm50_err
+          )) {
+        ERR("Failed to compile mesh shader vertex pass: ", SM50GetErrorMessageString(sm50_err));
+        return E_FAIL;
+      }
+      SM50_COMPILED_BITCODE compiled;
+      SM50GetCompiledBitcode(bitcode, &compiled);
+      DumpCompiledAIR("msv", debug_vs_hash, compiled);
+      auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+      auto lib = metal.newLibrary(data, err);
+      if (!lib) {
+        ERR("Failed to create ms vertex library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
+      vs_func = lib.newFunction("ms_vs_main");
+    }
+
+    WMTRenderPipelineInfo info;
+    WMT::InitializeRenderPipelineInfo(info);
+    bool dual_source_blending = false;
+    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
+      return hr;
+
+    if (pDesc->PS.pShaderBytecode) {
+      auto sha1 = Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
+      std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
+
+      SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
+      data_ps.dual_source_blending = dual_source_blending;
+      data_ps.disable_depth_output = (info.depth_pixel_format == WMTPixelFormatInvalid);
+      data_ps.unorm_output_reg_mask = 0;
+      data_ps.sample_mask = pDesc->SampleMask;
+      data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+      data_ps.next = &common;
+      if (use_link) {
+        ps_link.next = data_ps.next;
+        data_ps.next = &ps_link;
+      }
+      SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS_DATA data_db;
+      if (UseDepthBounds(info)) {
+        data_db.next = data_ps.next;
+        data_db.type = SM50_SHADER_PSO_PIXEL_DEPTH_BOUNDS;
+        data_db.depth_texture_index = kDepthBoundsTextureSlot;
+        data_db.bounds_buffer_index = kDepthBoundsBufferSlot;
+        data_db.sample_count = std::max(1u, pDesc->SampleDesc.Count);
+        data_ps.next = &data_db;
+      }
+
+      memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
+      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
+        data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info.colors[i].pixel_format);
+
+      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+      if (pDesc->pRootSignature) {
+        rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
+      } else {
+        rootsig.bytecode = pDesc->PS.pShaderBytecode;
+        rootsig.bytecode_length = pDesc->PS.BytecodeLength;
+      }
+      rootsig.next = &data_ps;
+
+      SM50ShaderBitcode ps_bitcode;
+      if (SM50Compile(
+              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+          )) {
+        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
+        return E_FAIL;
+      }
+      SM50_COMPILED_BITCODE ps_bitcode_compiled;
+      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+      DumpCompiledAIR("ps", debug_ps_hash, ps_bitcode_compiled);
+      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
+      auto ps_lib = metal.newLibrary(ps_data, err);
+      if (!ps_lib) {
+        ERR("Failed to create ps library: ", err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
+      ps_func = ps_lib.newFunction(ps_name.c_str());
+    }
+
+    info.vertex_function = vs_func.handle;
+    info.fragment_function = ps_func ? ps_func.handle : DepthBoundsFallbackFunction(pDesc, info, {});
+    pso = metal.newRenderPipelineState(info, err);
+    if (!pso) {
+      ERR("Failed to create mesh vertex PSO: ms ", std::hex, debug_vs_hash, " ps ", debug_ps_hash, std::dec, ": ",
+          err ? err.description().getUTF8String() : "unknown");
+      return E_FAIL;
+    }
+
+    {
+      /* pass 1: a mesh pipeline without rasterization */
+      WMTMeshRenderPipelineInfo mesh_info;
+      WMT::InitializeMeshRenderPipelineInfo(mesh_info);
+      bool unused = false;
+      if (FAILED(hr = InitializePSO(pDesc, mesh_info, unused)))
+        return hr;
+      mesh_info.rasterization_enabled = false;
+      mesh_info.object_function = object_func.handle;
+      mesh_info.mesh_function = mesh_func.handle;
+      mesh_info.fragment_function = NULL_OBJECT_HANDLE;
+      mesh_info.payload_memory_length = 16;
+      pso_mesh_pass = metal.newRenderPipelineState(mesh_info, err);
+      if (!pso_mesh_pass) {
+        ERR("Failed to create mesh pass PSO: ms ", std::hex, debug_vs_hash, std::dec, ": ",
+            err ? err.description().getUTF8String() : "unknown");
+        return E_FAIL;
+      }
+    }
+
+    SavePSOColors(info.colors, dual_source_blending);
+    variant_info_ = info;
+    keep_vs_func_ = std::move(vs_func);
+    keep_ps_func_ = std::move(ps_func);
+    keep_object_func_ = std::move(object_func);
+    keep_mesh_func_ = std::move(mesh_func);
+
+    InitializeDSSO(pDesc);
+    InitializeRasterizerState(pDesc);
+
+    is_mesh = 1;
+    return S_OK;
+  }
+
+  WMT::Reference<WMT::Function> keep_object_func_, keep_mesh_func_;
+};
+
 class MTLD3D12TessellationGraphicsPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
 protected:
   MTL_SHADER_REFLECTION ref_hs;
@@ -1518,11 +1772,15 @@ public:
 HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
-    bool DepthBoundsTestEnable
+    bool DepthBoundsTestEnable, const D3D12_SHADER_BYTECODE *pMS
 ) {
   InitReturnPtr(ppPipelineState);
   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
-  if (pDesc->GS.pShaderBytecode ||
+  if (pMS && pMS->pShaderBytecode) {
+    auto mesh = new MTLD3D12MeshGraphicsPipelineStateImpl(pDevice);
+    mesh->ms_bytecode = *pMS;
+    pso = Com<MTLD3D12GraphicsPipelineStateImpl>(mesh);
+  } else if (pDesc->GS.pShaderBytecode ||
       (pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON &&
        !pDesc->HS.pShaderBytecode))
     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));

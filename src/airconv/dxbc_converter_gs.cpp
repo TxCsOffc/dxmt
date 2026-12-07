@@ -1198,4 +1198,324 @@ convert_conservative_mesh_shader(
   return llvm::Error::success();
 }
 
+
+void setup_tgsm(
+  const ShaderInfo *shader_info, io_binding_map &resource_map, air::AirType &types, llvm::Module &module
+);
+
+/* D3D12 mesh shader (DXIL "ms", no amplification stage), pass 1: an object function runs the shader and writes
+   its outputs to a scratch buffer (no limit on the size of the outputs, unlike Metal's mesh outputs); the mesh
+   function that goes with it only exists because a mesh pipeline needs one and never runs. Pass 2
+   (convert_dxil_mesh_vertex) draws the triangles from the scratch buffer. */
+constexpr uint32_t kMeshArgsSlot = 28;    // constant uint[]: {groups x, groups y, first group of the chunk}
+constexpr uint32_t kMeshScratchSlot = 29; // device uint*: one record per group (mesh_group_stride)
+
+llvm::Error
+convert_dxil_mesh_shader(
+    SM50ShaderInternal *pShaderInternal, const char *name, llvm::LLVMContext &context, llvm::Module &module,
+    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+) {
+  auto func_signature = pShaderInternal->func_signature; // copy
+  auto shader_info = &(pShaderInternal->shader_info);
+  uint32_t regs = pShaderInternal->max_output_register;
+
+  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+  SM50_SHADER_FLAG shader_flags = {};
+  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
+    metal_version = sm50_common->metal_version;
+    shader_flags = sm50_common->flags;
+  }
+  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
+  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
+
+  std::string_view fn_name(name);
+  if (fn_name.size() > 5 && fn_name.substr(fn_name.size() - 5) == "_mesh") {
+    // the mesh function of the pipeline: it never runs (library of its own, one function each)
+    llvm::raw_null_ostream nulldbg{};
+    air::FunctionSignatureBuilder mesh_signature;
+    mesh_signature.DefineInput(air::InputPayload{.size = 16});
+    mesh_signature.DefineInput(air::InputMesh{1, 1, air::MeshOutputTopology::Triangle});
+    mesh_signature.DefineMeshVertexOutput(air::OutputPosition{.type = air::msl_float4});
+    auto [mesh_function, mesh_metadata] = mesh_signature.CreateFunction(name, context, module, 0, false);
+    auto bb = llvm::BasicBlock::Create(context, "entry", mesh_function);
+    llvm::IRBuilder<> mesh_builder(bb);
+    llvm::air::AIRBuilder mesh_air({}, mesh_builder, nulldbg);
+    setup_metal_version(module, metal_version);
+    mesh_air.CreateSetMeshPrimitiveCount(mesh_builder.getInt32(0));
+    mesh_builder.CreateRetVoid();
+    module.getOrInsertNamedMetadata("air.mesh")->addOperand(mesh_metadata);
+    return llvm::Error::success();
+  }
+
+  if (pShaderInternal->ms_output_topology != 2)
+    return llvm::make_error<UnsupportedFeature>("mesh shader: only triangle output is supported");
+
+  io_binding_map resource_map;
+  air::AirType types(context);
+
+  auto binding_map = rootsig ? setup_binding_rootsig(
+                                   shader_info, func_signature, module, kMeshShaderType, rootsig->bytecode,
+                                   rootsig->bytecode_length
+                               )
+                             : setup_binding_table2(shader_info, func_signature, module);
+  setup_tgsm(shader_info, resource_map, types, module);
+
+  func_signature.DefineInput(air::InputPayload{.size = 16});
+  auto tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
+  auto thread_in_tg_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
+  auto thread_index_idx = func_signature.DefineInput(air::InputThreadIndexInThreadgroup{});
+  func_signature.DefineInput(air::InputMeshGridProperties{});
+  auto args_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = {},
+      .location_index = kMeshArgsSlot,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::constant,
+      .type = air::msl_uint,
+      .arg_name = "mesh_args",
+      .raster_order_group = {}
+  });
+  auto scratch_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = {},
+      .location_index = kMeshScratchSlot,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read_write,
+      .address_space = air::AddressSpace::device,
+      .type = air::msl_uint,
+      .arg_name = "mesh_scratch",
+      .raster_order_group = {}
+  });
+
+  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
+
+  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
+  auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
+  llvm::IRBuilder<> builder(entry_bb);
+  llvm::raw_null_ostream nulldbg{};
+  llvm::air::AIRBuilder air(
+      {
+          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
+      },
+      builder, nulldbg
+  );
+  setup_metal_version(module, metal_version);
+
+  // the chunk's group k is group (first + k) of the dispatch
+  auto tg = function->getArg(tg_in_grid_idx);
+  auto args = function->getArg(args_idx);
+  auto load_arg = [&](uint32_t i) {
+    return builder.CreateLoad(types._int, builder.CreateConstGEP1_32(types._int, args, i));
+  };
+  auto k = builder.CreateExtractElement(tg, (uint32_t)0);
+  auto linear = builder.CreateAdd(load_arg(2), k);
+  auto gx_count = load_arg(0);
+  auto gy_count = load_arg(1);
+  llvm::Value *group_id = llvm::UndefValue::get(types._int3);
+  group_id = builder.CreateInsertElement(group_id, builder.CreateURem(linear, gx_count), (uint32_t)0);
+  group_id = builder.CreateInsertElement(
+      group_id, builder.CreateURem(builder.CreateUDiv(linear, gx_count), gy_count), (uint32_t)1
+  );
+  group_id = builder.CreateInsertElement(
+      group_id, builder.CreateUDiv(linear, builder.CreateMul(gx_count, gy_count)), (uint32_t)2
+  );
+  resource_map.ms_group_id = group_id;
+  resource_map.ms_local_id = function->getArg(thread_in_tg_idx);
+  resource_map.ms_local_linear_id = function->getArg(thread_index_idx);
+
+  uint32_t stride = mesh_group_stride(pShaderInternal);
+  resource_map.ms_index_base = 4;
+  resource_map.ms_vertex_base = 4 + ((pShaderInternal->ms_max_primitive_count * 3 + 3) & ~3u);
+  resource_map.ms_regs = regs;
+  auto scratch_base = builder.CreateMul(k, builder.getInt32(stride));
+  resource_map.ms_scratch =
+      builder.CreateGEP(types._int, function->getArg(scratch_idx), {scratch_base}, "group_record");
+
+  auto const none = builder.getInt32(~0u);
+  resource_map.ms_vertex_slot = builder.CreateAlloca(types._int, nullptr, "ms_vertex");
+  builder.CreateStore(none, resource_map.ms_vertex_slot);
+
+  resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, regs));
+  builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, regs)), resource_map.output.ptr_int4);
+  resource_map.output.ptr_float4 = builder.CreateBitCast(
+      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, regs)->getPointerTo()
+  );
+  resource_map.output_element_count = regs;
+
+  setup_temp_register(shader_info, resource_map, types, module, builder);
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
+
+  struct context ctx{
+      .builder = builder,
+      .air = air,
+      .binding = *binding_map,
+      .llvm = context,
+      .module = module,
+      .function = function,
+      .resource = resource_map,
+      .types = types,
+      .pso_sample_mask = 0xffffffff,
+      .shader_type = pShaderInternal->shader_type,
+      .metal_version = metal_version,
+  };
+
+  llvm::Expected<llvm::BasicBlock *> real_entry = dxil::convert_basicblocks(pShaderInternal->dxil_entry, ctx, epilogue_bb);
+  if (auto err = real_entry.takeError()) {
+    return err;
+  }
+  builder.CreateBr(real_entry.get());
+
+  // epilogue: the thread's vertex goes to the scratch buffer
+  builder.SetInsertPoint(epilogue_bb);
+  auto write_bb = llvm::BasicBlock::Create(context, "write_vertex", function);
+  auto done_bb = llvm::BasicBlock::Create(context, "done", function);
+  auto vertex = builder.CreateLoad(types._int, resource_map.ms_vertex_slot);
+  builder.CreateCondBr(builder.CreateICmpNE(vertex, none), write_bb, done_bb);
+  builder.SetInsertPoint(write_bb);
+  auto record = builder.CreateBitCast(
+      builder.CreateGEP(types._int, resource_map.ms_scratch, {builder.getInt32(resource_map.ms_vertex_base)}),
+      types._int4->getPointerTo((uint32_t)air::AddressSpace::device)
+  );
+  for (uint32_t r = 0; r < regs; r++) {
+    auto value = builder.CreateLoad(
+        types._int4, builder.CreateGEP(
+                         llvm::ArrayType::get(types._int4, regs), resource_map.output.ptr_int4,
+                         {builder.getInt32(0), builder.getInt32(r)}
+                     )
+    );
+    builder.CreateStore(
+        value, builder.CreateGEP(
+                   types._int4, record, {builder.CreateAdd(builder.CreateMul(vertex, builder.getInt32(regs)), builder.getInt32(r))}
+               )
+    );
+  }
+  builder.CreateBr(done_bb);
+  builder.SetInsertPoint(done_bb);
+  air.CreateSetMeshProperties(air.getInt3(0, 0, 0)); // no mesh threadgroups
+  builder.CreateRetVoid();
+  module.getOrInsertNamedMetadata("air.object")->addOperand(function_metadata);
+
+  return llvm::Error::success();
+}
+
+/* pass 2: a vertex function; vertex n of the draw is vertex (n % 3) of triangle ((n / 3) % primitives) of the
+   group (n / (3 * primitives)) of the chunk. A triangle the group did not emit is degenerate. */
+llvm::Error
+convert_dxil_mesh_vertex(
+    SM50ShaderInternal *pShaderInternal, const char *name, llvm::LLVMContext &context, llvm::Module &module,
+    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+) {
+  auto func_signature = pShaderInternal->func_signature; // copy
+  uint32_t regs = pShaderInternal->max_output_register;
+
+  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common))
+    metal_version = sm50_common->metal_version;
+
+  Prologues prologue;
+  Epilogues epilogue;
+  io_binding_map resource_map;
+  air::AirType types(context);
+
+  {
+    SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
+    SM50_SHADER_VARYING_LINK_DATA *varying_link = nullptr;
+    if (args_get_data<SM50_SHADER_VARYING_LINK, SM50_SHADER_VARYING_LINK_DATA>(pArgs, &varying_link))
+      sig_ctx.varying_link = varying_link;
+    for (auto &p : pShaderInternal->signature_handlers)
+      p(sig_ctx);
+  }
+
+  uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
+  uint32_t scratch_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = {},
+      .location_index = kMeshScratchSlot,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::device,
+      .type = air::msl_uint,
+      .arg_name = "mesh_scratch",
+      .raster_order_group = {}
+  });
+  uint32_t clip_distance_out_idx = ~0u;
+  if (pShaderInternal->clip_distance_scalars.size())
+    clip_distance_out_idx =
+        func_signature.DefineOutput(air::OutputClipDistance{pShaderInternal->clip_distance_scalars.size()});
+
+  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
+  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder(entry_bb);
+  llvm::raw_null_ostream nulldbg{};
+  llvm::air::AIRBuilder air({}, builder, nulldbg);
+  setup_metal_version(module, metal_version);
+
+  resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, regs));
+  resource_map.output.ptr_float4 = builder.CreateBitCast(
+      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, regs)->getPointerTo()
+  );
+  resource_map.output_element_count = regs;
+
+  uint32_t max_prims = pShaderInternal->ms_max_primitive_count;
+  uint32_t stride = mesh_group_stride(pShaderInternal);
+  uint32_t index_base = 4;
+  uint32_t vertex_base = 4 + ((max_prims * 3 + 3) & ~3u);
+  auto scratch = function->getArg(scratch_idx);
+  auto vid = function->getArg(vertex_idx);
+  auto per_group = builder.getInt32(max_prims * 3);
+  auto group = builder.CreateUDiv(vid, per_group);
+  auto local = builder.CreateURem(vid, per_group);
+  auto record = builder.CreateGEP(types._int, scratch, {builder.CreateMul(group, builder.getInt32(stride))});
+  auto count = builder.CreateLoad(types._int, record);
+  auto valid = builder.CreateICmpULT(builder.CreateUDiv(local, builder.getInt32(3)), count);
+  auto index = builder.CreateSelect(
+      valid,
+      builder.CreateLoad(
+          types._int, builder.CreateGEP(types._int, record, {builder.CreateAdd(local, builder.getInt32(index_base))})
+      ),
+      builder.getInt32(0)
+  );
+  auto vertices = builder.CreateBitCast(
+      builder.CreateGEP(types._int, record, {builder.getInt32(vertex_base)}),
+      types._int4->getPointerTo((uint32_t)air::AddressSpace::device)
+  );
+  for (uint32_t r = 0; r < regs; r++) {
+    auto value = builder.CreateLoad(
+        types._int4,
+        builder.CreateGEP(types._int4, vertices, {builder.CreateAdd(builder.CreateMul(index, builder.getInt32(regs)), builder.getInt32(r))})
+    );
+    // a triangle that does not exist: zeros, a position with w = 0 is clipped away
+    builder.CreateStore(
+        builder.CreateSelect(valid, value, llvm::ConstantAggregateZero::get(types._int4)),
+        builder.CreateGEP(
+            llvm::ArrayType::get(types._int4, regs), resource_map.output.ptr_int4, {builder.getInt32(0), builder.getInt32(r)}
+        )
+    );
+  }
+
+  IOHelper io(air, function, types, resource_map);
+  auto epilogue_result = epilogue.Run(function->getReturnType(), io);
+  if (auto err = epilogue_result.takeError())
+    return err;
+  auto value = epilogue_result.get();
+  if (pShaderInternal->clip_distance_scalars.size()) {
+    auto clip_distance_ty = llvm::ArrayType::get(types._float, pShaderInternal->clip_distance_scalars.size());
+    llvm::Value *clip_distance_array = llvm::ConstantAggregateZero::get(clip_distance_ty);
+    unsigned clip_distance_idx = 0;
+    for (auto &scalar : pShaderInternal->clip_distance_scalars) {
+      auto src_ptr = builder.CreateGEP(
+          llvm::ArrayType::get(types._float4, regs), resource_map.output.ptr_float4,
+          {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
+      );
+      clip_distance_array =
+          builder.CreateInsertValue(clip_distance_array, builder.CreateLoad(types._float, src_ptr), {clip_distance_idx++});
+    }
+    value = builder.CreateInsertValue(value, clip_distance_array, {clip_distance_out_idx});
+  }
+  builder.CreateRet(value);
+  module.getOrInsertNamedMetadata("air.vertex")->addOperand(function_metadata);
+  return llvm::Error::success();
+}
+
 } // namespace dxmt::dxbc

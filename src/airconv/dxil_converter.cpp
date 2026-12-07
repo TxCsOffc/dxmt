@@ -40,6 +40,8 @@ to_shader_scaler(ComponentType type) {
     return ScalerDataType::Short;
   case ComponentType::U16:
     return ScalerDataType::UShort;
+  case ComponentType::U64:
+    return ScalerDataType::ULong;
   case ComponentType::F16:
   case ComponentType::SNormF16:
   case ComponentType::UNormF16:
@@ -634,8 +636,29 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       continue;
     }
 
+    if (element.semantic_kind == SemanticKind::Barycentrics) {
+      // SV_Barycentrics has no register: the shader reads its three weights
+      // from the hardware barycentric coordinate (perspective-correct unless
+      // the signature asks for noperspective).
+      using namespace shader::common;
+      auto interpolation = to_air_interpolation(element.interpolation);
+      if (!interpolation || *interpolation == air::Interpolation::flat)
+        interpolation = air::Interpolation::center_perspective;
+      shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+        uint32_t arg = ctx.func_signature.DefineInput(air::InputBarycentricCoord{.interpolation = *interpolation});
+        ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+          return io.InitializeInputAttribute(InputAttribute::BarycentricCoord, arg);
+        });
+      });
+      continue;
+    }
+
     if (element.start_row < 0 || element.start_col < 0)
-      return unsupported("dxil: unsupported pixel shader input layout");
+      return unsupported(
+          "dxil: unsupported pixel shader input layout (" + element.name + ", semantic kind " +
+          std::to_string((uint32_t)element.semantic_kind) + ", row " + std::to_string(element.start_row) +
+          ", col " + std::to_string(element.start_col) + ")"
+      );
     uint32_t reg = (uint32_t)element.start_row;
     uint32_t mask = element_register_mask(element);
     max_input_register = std::max(max_input_register, reg + element.rows);
@@ -665,16 +688,27 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
           return err;
         shader->signature_handlers.push_back([=, user = *user, reg = reg + row,
                                               interpolation = *interpolation](SignatureContext &ctx) {
-          bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
+          bool vertex_value = bool(ctx.vertex_value_reg_mask & (1 << i));
+          bool pull_mode =
+              !vertex_value && bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
           auto type = *msl_type;
           if (ctx.varying_link)
-            type = narrow_varying_type(type, pixel_input_width(mask, pull_mode));
+            type = narrow_varying_type(type, pixel_input_width(mask, pull_mode || vertex_value));
           uint32_t arg = ctx.func_signature.DefineInput(
               air::InputFragmentStageIn{
-                  .user = user, .type = type, .interpolation = interpolation, .pull_mode = pull_mode
+                  .user = user, .type = type, .interpolation = interpolation, .pull_mode = pull_mode,
+                  .vertex_value = vertex_value
               }
           );
-          if (pull_mode) {
+          if (vertex_value) {
+            // A per-vertex attribute (nointerpolation): plain reads take the
+            // leading vertex, as D3D's flat attributes do.
+            std::string type_name = air::get_name(type);
+            ctx.resource.vertex_value_map[reg] = {arg, type_name};
+            ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+              return io.InitializeVertexValueInput(arg, reg, mask, type_name);
+            });
+          } else if (pull_mode) {
             ctx.resource.interpolant_map[reg] = interpolant_descriptor{
                 arg, (interpolation == air::Interpolation::sample_perspective ||
                       interpolation == air::Interpolation::center_perspective ||
@@ -979,6 +1013,99 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
   return llvm::Error::success();
 }
 
+/* D3D12 mesh shader. It runs as an object function that writes its outputs to a scratch buffer and a vertex
+   function reads them back, so its output signature is the one of a vertex shader (signature_handlers). */
+llvm::Error
+initialize_mesh_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+  using namespace dxmt::dxbc;
+
+  const EntryPoint &entry = shader->dxil_entry;
+  if (!entry.patch_constants.empty())
+    return unsupported("dxil: mesh shader primitive outputs are not supported");
+  shader->max_input_register = 0;
+
+  uint32_t output_count = (uint32_t)entry.outputs.size();
+  uint32_t max_output_register = 0;
+  for (uint32_t i = 0; i < output_count; ++i) {
+    const auto &element = entry.outputs[i];
+    if (element.semantic_kind == SemanticKind::ShadingRate)
+      continue;
+    if (element.start_row < 0 || element.start_col < 0)
+      return unsupported("dxil: unsupported mesh shader output layout");
+    uint32_t reg = element.start_row;
+    uint32_t mask = element_register_mask(element);
+    max_output_register = std::max(max_output_register, reg + element.rows);
+    switch (element.semantic_kind) {
+    case SemanticKind::Position: {
+      shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+        uint32_t out = ctx.func_signature.DefineOutput(air::OutputPosition{.type = air::msl_float4});
+        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+          return io.PopulateOutputSanitizePosition(reg, mask, ret, out);
+        });
+      });
+      break;
+    }
+    case SemanticKind::Arbitrary: {
+      auto msl_type = to_signature_msl_type(element.component_type);
+      if (!msl_type)
+        return unsupported("dxil: unsupported mesh shader output component type");
+      for (unsigned row = 0; row < element.rows; row++) {
+        auto user = element_attribute_name(element, row);
+        if (auto err = user.takeError())
+          return err;
+        shader->signature_handlers.push_back([=, user = *user, reg = reg + row](SignatureContext &ctx) {
+          auto type = *msl_type;
+          uint32_t out_mask = mask;
+          if (ctx.varying_link) {
+            uint32_t width = linked_varying_width(ctx.varying_link, user);
+            if (!width)
+              return; /* the pixel shader does not read it */
+            type = narrow_varying_type(type, width);
+            out_mask = mask & ((1u << width) - 1u);
+            if (!out_mask)
+              out_mask = 1u; /* read but never written: undefined in D3D */
+          }
+          uint32_t out = ctx.func_signature.DefineOutput(air::OutputVertex{.user = user, .type = type});
+          ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+            return io.PopulateOutput(reg, out_mask, ret, out);
+          });
+        });
+      }
+      break;
+    }
+    case SemanticKind::RenderTargetArrayIndex:
+    case SemanticKind::ViewPortArrayIndex: {
+      bool render_target = element.semantic_kind == SemanticKind::RenderTargetArrayIndex;
+      shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+        uint32_t out = ctx.func_signature.DefineOutput(
+            render_target ? air::FunctionOutput(air::OutputRenderTargetArrayIndex{})
+                          : air::FunctionOutput(air::OutputViewportArrayIndex{})
+        );
+        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+          return io.PopulateOutput(reg, mask, ret, out);
+        });
+      });
+      break;
+    }
+    case SemanticKind::ClipDistance:
+    case SemanticKind::CullDistance: {
+      bool clip = element.semantic_kind == SemanticKind::ClipDistance;
+      auto &scalars = clip ? shader->clip_distance_scalars : shader->cull_distance_scalars;
+      for (unsigned row = 0; row < element.rows; row++)
+        for (uint32_t component = 0; component < element.cols; component++)
+          scalars.push_back({(uint8_t)(element.start_col + component), (uint8_t)(reg + row)});
+      break;
+    }
+    default:
+      return unsupported(
+          "dxil: unsupported mesh shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
+      );
+    }
+  }
+  shader->max_output_register = max_output_register;
+  return llvm::Error::success();
+}
+
 llvm::Error
 initialize_hull_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
   using namespace dxmt::dxbc;
@@ -1175,6 +1302,10 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
     shader->shader_type = microsoft::D3D10_SB_GEOMETRY_SHADER;
     if (auto err = initialize_geometry_signature(shader))
       return err;
+  } else if (info.shader_model.stage == "ms") {
+    shader->shader_type = dxmt::dxbc::kMeshShaderType;
+    if (auto err = initialize_mesh_signature(shader))
+      return err;
   } else if (info.shader_model.stage == "hs") {
     shader->shader_type = microsoft::D3D11_SB_HULL_SHADER;
     if (auto err = initialize_hull_signature(shader))
@@ -1207,6 +1338,18 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
       shader->threadgroup_size[1] = n.y;
       shader->threadgroup_size[2] = n.z;
       func_signature.UseMaxWorkgroupSize(n.x * n.y * n.z);
+      break;
+    }
+    case EntryPropertyTag::MSState: {
+      auto n = property.ms_state.num_threads;
+      shader->threadgroup_size[0] = n.x;
+      shader->threadgroup_size[1] = n.y;
+      shader->threadgroup_size[2] = n.z;
+      shader->ms_max_vertex_count = property.ms_state.max_vertex_count;
+      shader->ms_max_primitive_count = property.ms_state.max_primitive_count;
+      shader->ms_output_topology = property.ms_state.output_topology;
+      if (property.ms_state.payload_size)
+        return llvm::make_error<UnsupportedFeature>("dxil: mesh shader payload (amplification) is not supported");
       break;
     }
     case EntryPropertyTag::GSState: {
@@ -1356,7 +1499,10 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
                             ? std::optional(dxmt::shader::common::ScalerDataType::Uint)
                             : to_shader_scaler(static_cast<ComponentType>(param & 0xff));
           if (!scaler)
-            return unsupported("dxil: unsupported direct heap resource component type");
+            return unsupported(
+                "dxil: unsupported direct heap resource component type " + std::to_string(param & 0xff) + " (kind " +
+                std::to_string((uint32_t)kind) + (is_uav ? ", uav)" : ", srv)")
+            );
           uint32_t stride = kind == ResourceKind::StructuredBuffer ? param : 0;
           if (is_uav) {
             dxbc::UnorderedAccessViewInfo uav{};
@@ -1495,6 +1641,15 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
         shader_info.pull_mode_reg_mask |= (1 << reg_index.value());
         break;
       }
+      case kOpAttributeAtVertex: {
+        auto reg_index = asU32(ci->getArgOperand(1));
+        if (!reg_index)
+          return unsupported("dxil: non-constant attributeAtVertex index");
+        if (reg_index.value() > 31)
+          return unsupported("dxil: attributeAtVertex index larger than 31");
+        shader_info.vertex_value_reg_mask |= (1 << reg_index.value());
+        break;
+      }
       case kOpMsad:
         shader_info.use_msad = true;
         break;
@@ -1553,6 +1708,7 @@ fill_varying_link(dxmt::dxbc::SM50ShaderInternal *shader, SM50_SHADER_VARYING_LI
     if (!interpolation)
       return false;
     bool pull_mode = bool(shader->shader_info.pull_mode_reg_mask & (1 << i)) && *interpolation != air::Interpolation::flat;
+    pull_mode = pull_mode || bool(shader->shader_info.vertex_value_reg_mask & (1 << i));
     uint32_t width = pixel_input_width(element_register_mask(element), pull_mode);
     for (unsigned row = 0; row < element.rows; row++) {
       auto user = element_attribute_name(element, row);
@@ -1607,6 +1763,13 @@ initialize(
     case microsoft::D3D10_SB_PIXEL_SHADER:
       pRefl->PixelShader.ValidRenderTargets = shader->pso_valid_output_reg_mask;
       pRefl->PixelShader.HasCoverageOutput = shader->ps_has_coverage_output;
+      break;
+    case dxmt::dxbc::kMeshShaderType:
+      pRefl->MeshMaxPrimitives = shader->ms_max_primitive_count;
+      pRefl->MeshGroupStride = mesh_group_stride(shader.get());
+      pRefl->ThreadgroupSize[0] = shader->threadgroup_size[0];
+      pRefl->ThreadgroupSize[1] = shader->threadgroup_size[1];
+      pRefl->ThreadgroupSize[2] = shader->threadgroup_size[2];
       break;
     case microsoft::D3D10_SB_GEOMETRY_SHADER:
       pRefl->GeometryShader.GSPassThrough = ~0u;

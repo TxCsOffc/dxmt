@@ -57,6 +57,7 @@ struct IndirectComputeCommandData {
 
 constexpr uint32_t kIndirectRenderCommandFlagIsGeometry = 1 << 0;
 constexpr uint32_t kIndirectRenderCommandFlagIsTessellation = 1 << 1;
+constexpr uint32_t kIndirectRenderCommandFlagIsMeshShader = 1 << 2;
 
 struct IndirectRenderCommandData {
   uint64_t cmd_buf;
@@ -80,10 +81,12 @@ struct IndirectRenderCommandData {
   union {
     uint32_t vertex_per_warp;
     uint32_t control_point_count;
+    uint32_t mesh_arg1; /* mesh shader: vertices per group */
   };
   union {
     uint32_t vertex_increment_per_warp;
     uint32_t threads_per_patch;
+    uint32_t mesh_arg2; /* mesh shader: groups that fit the scratch buffer */
   };
 };
 

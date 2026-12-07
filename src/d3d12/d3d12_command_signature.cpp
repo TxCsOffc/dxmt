@@ -232,10 +232,11 @@ public:
         source << "d3d12_dispatch_rays_desc rays;\n";
         break;
       }
-      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-        /* mesh shader tier is reported as not supported, so a valid app never asks for this */
-        ERR("D3D12CommandSignature: mesh dispatch with mesh shaders reported unsupported");
-        return E_NOTIMPL;
+      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: {
+        side_effect = arg.Type;
+        source << "packed_uint3 dispatch_mesh;\n";
+        break;
+      }
       default:
         return E_INVALIDARG;
       }
@@ -293,9 +294,14 @@ public:
     } else {
       source << "bool is_geometry = command_data.flags & " << kIndirectRenderCommandFlagIsGeometry << ";\n";
       source << "bool is_mesh_emulated = command_data.flags & "
-             << (kIndirectRenderCommandFlagIsGeometry | kIndirectRenderCommandFlagIsTessellation) << ";\n";
+             << (kIndirectRenderCommandFlagIsGeometry | kIndirectRenderCommandFlagIsTessellation |
+                 kIndirectRenderCommandFlagIsMeshShader)
+             << ";\n";
       source << "render_command cmd(command_data.cmd_buf, i);\n";
-      source << "if (is_mesh_emulated) command_data.mesh_draw_args[i] = packed_uint3(0); else cmd.reset();\n";
+      source << "if (is_mesh_emulated) {\n"
+                "command_data.mesh_draw_args[i] = packed_uint3(0);\n"
+                "reinterpret_cast<device uint *>(command_data.dyn_ib_args + i)[0] = 0;\n"
+                "} else cmd.reset();\n";
     }
     source << "if (i >= count) return;\n";
     source << "device ulong * rootsig_qwords = command_data.rootsig_qwords + "
@@ -366,6 +372,19 @@ public:
                   "arg.draw_indexed.instance_count, arg.draw_indexed.base_vertex_location, "
                   "arg.draw_indexed.start_instance_location);\n";
         source << "}\n";
+        break;
+      }
+      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: {
+        /* a mesh shader dispatch runs as two passes (see DispatchMesh); the first is a mesh dispatch of
+           min(groups, capacity of the scratch buffer) groups, the second draws their triangles. The slot of
+           dyn_ib_args holds the arguments of the second draw and the object function's {x, y, first, 0}. */
+        source << "device uint * mo = reinterpret_cast<device uint *>(command_data.dyn_ib_args + i);\n"
+                  "uint mesh_groups = min(arg.dispatch_mesh.x * arg.dispatch_mesh.y * arg.dispatch_mesh.z, "
+                  "command_data.mesh_arg2);\n"
+                  "mo[0] = mesh_groups * command_data.mesh_arg1; mo[1] = 1u; mo[2] = 0u; mo[3] = 0u;\n"
+                  "mo[4] = arg.dispatch_mesh.x; mo[5] = arg.dispatch_mesh.y; mo[6] = 0u; mo[7] = 0u;\n"
+                  "command_data.mesh_draw_args[i] = packed_uint3(mesh_groups, mesh_groups ? 1u : 0u, "
+                  "mesh_groups ? 1u : 0u);\n";
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: {

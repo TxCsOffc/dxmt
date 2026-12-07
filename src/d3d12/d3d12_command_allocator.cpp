@@ -133,8 +133,10 @@ MTLD3D12CommandAllocatorImpl::QueryInterface(REFIID riid, void **ppvObject) {
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D12CommandAllocatorImpl::Reset() {
-  if (encoder_last)
+  if (encoder_last) {
+    ERR("D3D12CommandAllocator::Reset: a command list recorded on it is still open");
     return E_FAIL;
+  }
 
   for (auto &encoder_list : encoder_lists_) {
     EncoderData *next = encoder_list.next;
@@ -325,7 +327,7 @@ IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount
 ) {
-  const bool use_emulated_mesh = pPSO->is_geometry || pPSO->is_tess;
+  const bool use_emulated_mesh = pPSO->is_geometry || pPSO->is_tess || pPSO->is_mesh;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
 
@@ -338,6 +340,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     data->flags |= kIndirectRenderCommandFlagIsGeometry;
   if (pPSO->is_tess)
     data->flags |= kIndirectRenderCommandFlagIsTessellation;
+  if (pPSO->is_mesh)
+    data->flags |= kIndirectRenderCommandFlagIsMeshShader;
 
   if (!use_emulated_mesh) {
     WMTIndirectCommandBufferInfo info;

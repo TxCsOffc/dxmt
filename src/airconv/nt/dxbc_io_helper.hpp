@@ -23,6 +23,13 @@ public:
       uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false
   );
 
+  /* A vertex_value input: the register takes the leading vertex's value. */
+  llvm::Error InitializeVertexValueInput(
+      uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, const std::string &TypeName
+  );
+
+  llvm::Error StoreInput(llvm::Value *Value, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false);
+
   llvm::Error InitializeInterpolatedInput(
       uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask,
       air::Interpolation Interpolation, uint32_t AtSampleIndex
