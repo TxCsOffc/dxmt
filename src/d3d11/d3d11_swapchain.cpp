@@ -168,6 +168,8 @@ public:
 
     preferred_max_frame_rate =
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
+    allow_tearing_opt_ =
+        Config::getInstance().getOption<bool>("d3d11.allowTearing", false);
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
         current_mode.refreshRate.denominator != 0 &&
@@ -778,6 +780,15 @@ public:
                                                : init_refresh_rate_),
                  preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
 
+    /* SyncInterval 0 presents without waiting for the display when d3d11.allowTearing is set; otherwise the layer
+       always syncs to the display and a game is held at the refresh rate (120 fps) whatever its own limit is */
+    bool display_sync = !(allow_tearing_opt_ && SyncInterval == 0);
+    presenter->changeDisplaySync(display_sync);
+    if (display_sync != last_logged_display_sync_) {
+      last_logged_display_sync_ = display_sync;
+      WARN("D3D11SwapChain::Present: sync=", SyncInterval, " displaySync=", display_sync);
+    }
+
     auto &cmd_queue = device_->GetDXMTDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
@@ -1087,6 +1098,8 @@ private:
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
+  bool allow_tearing_opt_ = false;
+  bool last_logged_display_sync_ = true;
   HUDState hud;
   Rc<Presenter> presenter;
   ModeSetGuard modeset_guard_;

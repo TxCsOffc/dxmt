@@ -64,6 +64,12 @@ public:
     return m - epochs_.front().base;
   }
 
+  /* the event's current value, for traces */
+  uint64_t
+  metalValue() const {
+    return sharedEvent().signaledValue();
+  }
+
   /* the game signals this value now: the metal value to signal, or 0 if the fence already has it */
   uint64_t
   prepareSignal(uint64_t value) {

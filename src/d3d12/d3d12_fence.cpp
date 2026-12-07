@@ -20,6 +20,7 @@
 #include "d3d12_device_child.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
+#include "d3d12_synctrace.hpp"
 
 namespace dxmt {
 
@@ -87,6 +88,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Signal(UINT64 Value) {
+    if (SyncTrace::get().active())
+      SyncTrace::get().line(str::format("CPU Signal fence ", (void *)fence.ptr(), " = ", Value, " (event at ", fence->metalValue(), ")"));
     fence->signal(Value);
     return S_OK;
   }

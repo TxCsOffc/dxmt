@@ -149,6 +149,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
   bool allow_tearing_opt_ = false;
+  bool ignore_sync_interval_opt_ = false;
   UINT last_logged_sync_ = UINT_MAX;
   UINT last_logged_flags_ = UINT_MAX;
   bool last_logged_sync_enabled_ = true;
@@ -213,6 +214,7 @@ public:
 
     preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
     allow_tearing_opt_ = Config::getInstance().getOption<bool>("d3d12.allowTearing", false);
+    ignore_sync_interval_opt_ = Config::getInstance().getOption<bool>("d3d12.ignoreSyncInterval", false);
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) && current_mode.refreshRate.denominator != 0 &&
         current_mode.refreshRate.numerator != 0) {
@@ -766,8 +768,11 @@ public:
     /* Frame generation presents an interpolated and a rendered frame back to back; keep displaySync enabled
      * and pace them over the rendered frame interval even when the app requests SyncInterval=0 / ALLOW_TEARING
      * (Metal has no tearing; unpaced back-to-back presents cause 1:3 cadence / double images). */
-    bool tearing = allow_tearing_opt_ && (SyncInterval == 0) && !fg_active;
+    /* d3d12.ignoreSyncInterval: a game's own vsync (SyncInterval 1..4) is presented like SyncInterval 0 */
+    bool tearing = allow_tearing_opt_ && (SyncInterval == 0 || ignore_sync_interval_opt_) && !fg_active;
     bool display_sync = !tearing;
+    if (tearing)
+      SyncInterval = 0;
     if (display_sync != presenter_display_sync_) {
       queue_->DrainSubmissions(); /* the presenter is used by the Present being encoded */
       presenter_display_sync_ = display_sync;
