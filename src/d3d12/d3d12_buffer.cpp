@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "util_env.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 #include "com/com_pointer.hpp"
@@ -102,6 +103,13 @@ public:
       buffer->rename(buffer->allocate(flags));
     }
     device_->RegisterResidencyAndVA(buffer->current());
+    {
+      static const bool track_small = !env::getEnvVar("DXMT_DLSS_DUMP").empty();
+      if (track_small && desc_.Width <= 4096 && !reserved) {
+        std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+        g_small_buffers.push_back(buffer);
+      }
+    }
 
     return S_OK;
   };

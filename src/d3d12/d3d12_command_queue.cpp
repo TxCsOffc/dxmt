@@ -1216,6 +1216,7 @@ public:
         }
         case EncoderType::TemporalUpscale: {
           auto data = static_cast<TemporalUpscaleEncoderData *>(current);
+          std::function<void()> dump_after_scale;
           if (auto dump_dir = env::getEnvVar("DXMT_DLSS_DUMP"); !dump_dir.empty()) {
             /* debug: with the file <dir>now.flag present, writes the upscaler's input to <dir>dlss_in_<n>.bin
                (u32 width, height, pixel format, then the pixels) */
@@ -1225,11 +1226,16 @@ public:
               remove(flag_path.c_str());
               static std::atomic<uint32_t> dump_index{0};
               uint32_t index = dump_index.fetch_add(1);
-              auto dump_texture = [&](WMT::Texture src, const char *name) {
+              auto dump_texture = [&, dump_dir, index](WMT::Texture src, const char *name) {
                 uint32_t w = src.width(), h = src.height(), fmt = (uint32_t)src.pixelFormat();
-                uint32_t bpp = fmt == WMTPixelFormatRGBA16Float ? 8 : 4;
+                uint32_t depth = std::max<uint32_t>(src.depth(), 1);
+                uint32_t bpp = fmt == WMTPixelFormatRGBA16Float ? 8
+                               : fmt == WMTPixelFormatRGBA32Float ? 16
+                               : fmt == WMTPixelFormatRG32Float ? 8
+                               : (fmt == WMTPixelFormatR16Float || fmt == WMTPixelFormatR16Unorm) ? 2
+                               : fmt == WMTPixelFormatR8Unorm ? 1 : 4;
                 WMTBufferInfo binfo{};
-                binfo.length = uint64_t(w) * h * bpp;
+                binfo.length = uint64_t(w) * h * depth * bpp;
                 binfo.options = WMTResourceStorageModeShared;
                 auto dump_buffer = device_->GetMTLDevice().newBuffer(binfo);
                 if (!dump_buffer)
@@ -1247,34 +1253,92 @@ public:
                 cmd.level = 0;
                 cmd.options = fmt == WMTPixelFormatDepth32Float ? WMTBlitOptionDepthFromDepthStencil : WMTBlitOptionNone;
                 cmd.origin = {0, 0, 0};
-                cmd.size = {w, h, 1};
+                cmd.size = {w, h, depth};
                 cmd.dst = dump_buffer.handle;
                 cmd.offset = 0;
                 cmd.bytes_per_row = w * bpp;
-                cmd.bytes_per_image = 0;
+                cmd.bytes_per_image = depth > 1 ? w * h * bpp : 0;
                 head.next.set(&cmd);
                 copy.encodeCommands(&head);
                 copy.updateFence(fence_);
                 copy.endEncoding();
                 auto path = str::format(dump_dir, name, index, ".bin");
                 void *mem = binfo.memory.ptr;
-                WMT::CommandBuffer waiting = cmdbuf;
                 std::thread([=]() mutable {
-                  while (waiting.status() < WMTCommandBufferStatusCompleted)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                  /* the command buffer's handle may be gone by now; frames take far less than this */
+                  std::this_thread::sleep_for(std::chrono::seconds(5));
                   if (FILE *f = fopen(path.c_str(), "wb")) {
-                    uint32_t hdr[3] = {w, h, fmt};
+                    uint32_t hdr[3] = {w, h * depth, fmt};
                     fwrite(hdr, 4, 3, f);
-                    fwrite(mem, 1, size_t(w) * h * bpp, f);
+                    fwrite(mem, 1, size_t(w) * h * depth * bpp, f);
                     fclose(f);
                   }
                   (void)dump_buffer;
                 }).detach();
                 WARN("DLSS dump queued: ", path, " format ", fmt);
               };
+              dump_after_scale = [dump_texture, data]() { dump_texture(data->output.texture(), "dlss_out_"); };
+              {
+                std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+                uint32_t n = 0;
+                for (auto &buf : g_small_buffers) {
+                  auto *alloc = buf->current();
+                  if (!alloc)
+                    continue;
+                  WMT::Buffer src = alloc->buffer();
+                  uint64_t len = alloc->length();
+                  if (!src || len == 0 || len > 4096)
+                    continue;
+                  WMTBufferInfo binfo{};
+                  binfo.length = len;
+                  binfo.options = WMTResourceStorageModeShared;
+                  auto dump_buffer = device_->GetMTLDevice().newBuffer(binfo);
+                  if (!dump_buffer)
+                    continue;
+                  auto copy = cmdbuf.blitCommandEncoder();
+                  copy.waitForFence(fence_);
+                  wmtcmd_blit_nop head{};
+                  head.type = WMTBlitCommandNop;
+                  head.next.set(0);
+                  wmtcmd_blit_copy_from_buffer_to_buffer cmd{};
+                  cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+                  cmd.next.set(0);
+                  cmd.src = src.handle;
+                  cmd.src_offset = 0;
+                  cmd.dst = dump_buffer.handle;
+                  cmd.dst_offset = 0;
+                  cmd.copy_length = len;
+                  head.next.set(&cmd);
+                  copy.encodeCommands(&head);
+                  copy.updateFence(fence_);
+                  copy.endEncoding();
+                  auto path = str::format(dump_dir, "buf_", n++, "_", len, "_", index, ".bin");
+                  void *mem = binfo.memory.ptr;
+                  std::thread([=]() mutable {
+                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    if (FILE *f = fopen(path.c_str(), "wb")) {
+                      fwrite(mem, 1, size_t(len), f);
+                      fclose(f);
+                    }
+                    (void)dump_buffer;
+                  }).detach();
+                }
+              }
               dump_texture(data->input.texture(), "dlss_in_");
               dump_texture(data->depth.texture(), "dlss_depth_");
               dump_texture(data->motion.texture(), "dlss_mv_");
+              {
+                std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+                uint32_t n = 0;
+                for (auto &tex : g_tiny_textures) {
+                  TextureViewRef view;
+                  view = tex->view(tex->fullView);
+                  WMT::Texture mtl = view.texture();
+                  if (!mtl)
+                    continue;
+                  dump_texture(mtl, str::format("tiny_", n++, "_", mtl.width(), "x", mtl.height(), "x", mtl.depth(), "_").c_str());
+                }
+              }
             }
           }
           auto begin = cmdbuf.blitCommandEncoder();
@@ -1296,6 +1360,8 @@ public:
           end.waitForFence(data->scaler->fence());
           end.updateFence(fence_);
           end.endEncoding();
+          if (dump_after_scale)
+            dump_after_scale();
           break;
         }
         }
@@ -1497,6 +1563,143 @@ public:
 
     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
     auto &view = g->texture->view(g->texture->fullView);
+
+    if (auto dump_dir = env::getEnvVar("DXMT_DLSS_DUMP"); !dump_dir.empty()) {
+      /* debug: with the file <dir>present.flag, writes the finished frame (back buffer) to <dir>final_<n>.bin */
+      {
+        /* trace flag: <dir>trace.flag turns the dispatch/draw trace on for the next frame (1 = armed, 2 = tracing) */
+        int s = g_trace_dispatch.load();
+        if (s == 2)
+          g_trace_dispatch.store(0);
+        else if (s == 1)
+          g_trace_dispatch.store(2);
+        else if (FILE *tf = fopen((dump_dir + "trace.flag").c_str(), "rb")) {
+          fclose(tf);
+          remove((dump_dir + "trace.flag").c_str());
+          g_trace_dispatch.store(1);
+        }
+      }
+      auto flag_path = dump_dir + "present.flag";
+      if (FILE *flag = fopen(flag_path.c_str(), "rb")) {
+        fclose(flag);
+        remove(flag_path.c_str());
+        static std::atomic<uint32_t> final_index{0};
+        WMT::Texture src = view.texture;
+        {
+          std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+          uint32_t total = std::min<uint32_t>(g_debug_draw_next, 4096);
+          WARN("final frame: target handle ", src.handle, ", ", total, " recorded draws; draws to it, newest last:");
+          for (uint32_t i = 0; i < total; i++) {
+            auto &r = g_debug_draws[(g_debug_draw_next - total + i) % 4096];
+            if (r.target == src.handle)
+              WARN("  final-draw #", i, " pso ", r.pso_id, " ps ", std::hex, r.ps_hash, " vs ", r.vs_hash, std::dec, " ", r.width,
+                   "x", r.height);
+          }
+          for (uint32_t i = total > 40 ? total - 40 : 0; i < total; i++) {
+            auto &r = g_debug_draws[(g_debug_draw_next - total + i) % 4096];
+            WARN("  last-draw #", i, " pso ", r.pso_id, " ps ", std::hex, r.ps_hash, " target ", r.target, std::dec, " ", r.width,
+                 "x", r.height);
+          }
+        }
+        std::vector<uint64_t> targets{src.handle};
+        {
+          std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+          uint32_t total = std::min<uint32_t>(g_debug_draw_next, 4096);
+          for (uint32_t i = total; i-- > 0 && targets.size() < 4;) {
+            auto &r = g_debug_draws[(g_debug_draw_next - total + i) % 4096];
+            if (r.target && std::find(targets.begin(), targets.end(), r.target) == targets.end())
+              targets.push_back(r.target);
+          }
+        }
+        uint32_t final_n = final_index.fetch_add(1);
+        {
+          /* every texture of the output's size (the title's frame is one of them) */
+          std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+          for (auto &tex : g_output_size_textures) {
+            TextureViewRef view;
+            view = tex->view(tex->fullView);
+            WMT::Texture mtl = view.texture();
+            if (mtl && std::find(targets.begin(), targets.end(), mtl.handle) == targets.end())
+              targets.push_back(mtl.handle);
+          }
+        }
+        for (size_t ti = 0; ti < targets.size(); ti++) {
+          WMT::Texture tex;
+          tex.handle = targets[ti];
+          uint32_t w = tex.width(), h = tex.height(), fmt = (uint32_t)tex.pixelFormat();
+          if (ti > 0 && (w < 40))
+            continue;
+          uint32_t bpp = 0;
+          switch (fmt) {
+          case 10: bpp = 1; break;
+          case 20: case 25: bpp = 2; break;
+          case 55: case 65: case 70: case 71: case 80: case 81: case 90: case 91: case 92: case 93: case 94: bpp = 4; break;
+          case 105: case 115: bpp = 8; break;
+          case 125: bpp = 16; break;
+          default: break;
+          }
+          if (!bpp)
+            continue;
+          WMTBufferInfo binfo{};
+          binfo.length = uint64_t(w) * h * bpp;
+          binfo.options = WMTResourceStorageModeShared;
+          auto dump_buffer = device_->GetMTLDevice().newBuffer(binfo);
+          if (!dump_buffer)
+            continue;
+          auto copy = cmdbuf.blitCommandEncoder();
+          copy.waitForFence(fence_);
+          wmtcmd_blit_nop head{};
+          head.type = WMTBlitCommandNop;
+          head.next.set(0);
+          wmtcmd_blit_copy_from_texture_to_buffer_withblitoption cmd{};
+          cmd.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+          cmd.next.set(0);
+          cmd.src = tex.handle;
+          cmd.slice = 0;
+          cmd.level = 0;
+          cmd.options = WMTBlitOptionNone;
+          cmd.origin = {0, 0, 0};
+          cmd.size = {w, h, 1};
+          cmd.dst = dump_buffer.handle;
+          cmd.offset = 0;
+          cmd.bytes_per_row = w * bpp;
+          cmd.bytes_per_image = 0;
+          head.next.set(&cmd);
+          copy.encodeCommands(&head);
+          copy.updateFence(fence_);
+          copy.endEncoding();
+          {
+            std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+            uint32_t total = std::min<uint32_t>(g_debug_draw_next, 4096), shown = 0, count = 0;
+            std::string who;
+            for (uint32_t i = total; i-- > 0;) {
+              auto &r = g_debug_draws[(g_debug_draw_next - total + i) % 4096];
+              if (r.target != tex.handle)
+                continue;
+              count++;
+              if (shown < 3) {
+                who += str::format(" [pso ", r.pso_id, " ps ", std::hex, r.ps_hash, " vs ", r.vs_hash, std::dec, "]");
+                shown++;
+              }
+            }
+            WARN("final dump t", ti, " handle ", tex.handle, " fmt ", fmt, " ", w, "x", h, " draws-to-it ", count, who);
+          }
+          auto path = str::format(dump_dir, "final_", final_n, "_t", ti, ".bin");
+          void *mem = binfo.memory.ptr;
+          std::thread([=]() mutable {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            if (FILE *f = fopen(path.c_str(), "wb")) {
+              uint32_t hdr[3] = {w, h, fmt};
+              fwrite(hdr, 4, 3, f);
+              fwrite(mem, 1, size_t(w) * h * bpp, f);
+              fclose(f);
+            }
+            (void)dump_buffer;
+          }).detach();
+          WARN("final frame dump queued: ", path, " format ", fmt);
+        }
+      }
+    }
 
     auto state = presenter->synchronizeLayerProperties();
     auto drawable = presenter->encodeCommands(

@@ -19,6 +19,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 using namespace llvm;
 using namespace llvm::air;
@@ -129,8 +130,75 @@ Converter::TranslateFunction(const llvm::Function *Fn, llvm::BasicBlock *ReturnB
       auto Result = TranslateInstruction(&Inst);
       if (!Result)
         return Result.takeError();
-      if (*Result && !(*Result)->getType()->isVoidTy())
+      if (*Result && !(*Result)->getType()->isVoidTy()) {
+        /* debug hooks (DXMT_PS_SCALE / DXMT_PS_FORCE / DXMT_PS_REF): "<slots>:<n>:<v>:..." edit float value %n of the
+           DXIL function with <slots> numbered values (args, then per BB the BB slot and each non-void instruction).
+           SCALE multiplies by <v>, FORCE replaces with the constant <v>, REF replaces with the earlier value %<v>. */
+        struct DbgSlots {
+          const llvm::Function *F = nullptr;
+          unsigned Total = 0;
+          llvm::DenseMap<const llvm::Instruction *, unsigned> Of;
+          std::vector<const llvm::Instruction *> ByNum;
+        };
+        static const std::string SpecS = []() { const char *e = getenv("DXMT_PS_SCALE"); return std::string(e ? e : ""); }();
+        static const std::string SpecF = []() { const char *e = getenv("DXMT_PS_FORCE"); return std::string(e ? e : ""); }();
+        static const std::string SpecR = []() { const char *e = getenv("DXMT_PS_REF"); return std::string(e ? e : ""); }();
+        if ((!SpecS.empty() || !SpecF.empty() || !SpecR.empty()) && (*Result)->getType()->isFloatTy()) {
+          thread_local DbgSlots Dbg;
+          auto *F = Inst.getFunction();
+          if (Dbg.F != F || !Dbg.Of.count(&Inst)) {
+            Dbg.F = F;
+            Dbg.Of.clear();
+            Dbg.ByNum.clear();
+            unsigned Slot = 0;
+            for (auto &Arg : F->args()) { (void)Arg; Dbg.ByNum.push_back(nullptr); Slot++; }
+            for (auto &B : *F) {
+              Dbg.ByNum.push_back(nullptr);
+              Slot++;
+              for (auto &I : B)
+                if (!I.getType()->isVoidTy()) {
+                  Dbg.Of[&I] = Slot;
+                  Dbg.ByNum.push_back(&I);
+                  Slot++;
+                }
+            }
+            Dbg.Total = Slot;
+          }
+          auto MineIt = Dbg.Of.find(&Inst);
+          unsigned Mine = MineIt == Dbg.Of.end() ? ~0u : MineIt->second;
+          auto Spec3 = [&](const std::string &Spec, auto &&Apply) {
+            if (Spec.empty() || Mine == ~0u)
+              return;
+            unsigned Total = 0;
+            if (sscanf(Spec.c_str(), "%u", &Total) != 1 || Total != Dbg.Total)
+              return;
+            const char *q = strchr(Spec.c_str(), ':');
+            while (q) {
+              unsigned N = 0;
+              char Tail[64] = {0};
+              if (sscanf(q + 1, "%u:%63[^:]", &N, Tail) != 2)
+                break;
+              if (N == Mine)
+                Apply(Tail);
+              q = strchr(q + 1, ':');
+              if (q) q = strchr(q + 1, ':');
+            }
+          };
+          Spec3(SpecS, [&](const char *V) {
+            *Result = ir.CreateFMul(*Result, llvm::ConstantFP::get(ir.getFloatTy(), (float)atof(V)));
+          });
+          Spec3(SpecF, [&](const char *V) { *Result = llvm::ConstantFP::get(ir.getFloatTy(), (float)atof(V)); });
+          Spec3(SpecR, [&](const char *V) {
+            unsigned Src = (unsigned)atoi(V);
+            if (Src < Dbg.ByNum.size() && Dbg.ByNum[Src]) {
+              auto It = value_map_.find(Dbg.ByNum[Src]);
+              if (It != value_map_.end() && It->second->getType()->isFloatTy())
+                *Result = It->second;
+            }
+          });
+        }
         value_map_[&Inst] = *Result;
+      }
     }
   }
 
@@ -2697,6 +2765,43 @@ Converter::EmitStoreOutput(const CallInst &Call) {
     return unsupported("dxil: missing storeOutput value");
   const auto &signature = entry.outputs[*Element];
   auto *Stored = *Value;
+
+  /* debug: DXMT_PS_PROBE="<slots>:<iR>:<sR>:<iG>:<sG>:<iB>:<sB>" replaces the colour of the pixel shader whose DXIL
+     function has <slots> numbered values (the %N of the disassembly) with %iR*sR, %iG*sG, %iB*sB, to read a shader's
+     intermediate values from a dump of its target. Only values that dominate the store work. */
+  if (signature.semantic_kind == SemanticKind::Target && *Component < 3) {
+    static const std::string ProbeSpec = []() {
+      const char *e = getenv("DXMT_PS_PROBE");
+      return std::string(e ? e : "");
+    }();
+    if (!ProbeSpec.empty()) {
+      unsigned Total = 0, Idx[3] = {0, 0, 0};
+      float Scale[3] = {1, 1, 1};
+      if (sscanf(ProbeSpec.c_str(), "%u:%u:%f:%u:%f:%u:%f", &Total, &Idx[0], &Scale[0], &Idx[1], &Scale[1], &Idx[2],
+                 &Scale[2]) == 7) {
+        auto *F = Call.getFunction();
+        std::vector<const llvm::Value *> Slots;
+        for (auto &Arg : F->args())
+          Slots.push_back(&Arg);
+        for (auto &BB : *F) {
+          Slots.push_back(&BB);
+          for (auto &I : BB)
+            if (!I.getType()->isVoidTy())
+              Slots.push_back(&I);
+        }
+        if (Slots.size() == Total) {
+          auto Probe = Get(const_cast<llvm::Value *>(Slots[Idx[*Component]]));
+          if (Probe && *Probe) {
+            llvm::Value *V = *Probe;
+            if (V->getType()->isIntegerTy(32))
+              V = ir.CreateBitCast(V, ir.getFloatTy());
+            if (V->getType()->isFloatTy())
+              Stored = ir.CreateFMul(V, llvm::ConstantFP::get(ir.getFloatTy(), Scale[*Component]));
+          }
+        }
+      }
+    }
+  }
 
   switch (signature.semantic_kind) {
   case SemanticKind::Position:

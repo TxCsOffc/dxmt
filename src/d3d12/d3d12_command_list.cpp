@@ -22,6 +22,7 @@
 #include "dxmt_format.hpp"
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_set>
 #include <cmath>
@@ -217,8 +218,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   /* state */
 
   Flags<DirtyState> dirty_state_;
-
   bool compute_pending_barrier_ = false; /* previous dispatch in this compute encoder wrote buffers */
+
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
   uint64_t index_buffer_address;
@@ -1053,6 +1054,27 @@ public:
       LabelPassWithShader(str::format(
           "R ps", std::hex, pso_graphics_->debug_ps_hash, " vs", pso_graphics_->debug_vs_hash, std::dec, " ", pass_rt_width_, "x",
           pass_rt_height_, " f", (unsigned)pass_color_formats_[0]));
+    {
+      static const bool record_draws = !env::getEnvVar("DXMT_DLSS_DUMP").empty();
+      if (record_draws && allocator_->encoder_current) {
+        auto *enc = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+        DebugDrawRecord rec{enc->colors[0].attachment ? enc->colors[0].attachment.texture().handle : 0, pso_graphics_->debug_id,
+                            pso_graphics_->debug_ps_hash, pso_graphics_->debug_vs_hash, enc->render_target_width,
+                            enc->render_target_height};
+        std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+        if (g_debug_draws.size() < 4096)
+          g_debug_draws.resize(4096);
+        g_debug_draws[g_debug_draw_next++ % 4096] = rec;
+        if (g_trace_dispatch.load() == 2)
+          WARN("TRACE G ps ", std::hex, rec.ps_hash, std::dec, " rt ", rec.width, "x", rec.height);
+        if (rec.width <= 4 && rec.height <= 4) {
+          static std::set<uint64_t> seen_tiny;
+          if (seen_tiny.insert(rec.ps_hash).second)
+            WARN("tiny-RT draw ", rec.width, "x", rec.height, " pso ", rec.pso_id, " ps ", std::hex, rec.ps_hash, " vs ",
+                 rec.vs_hash, std::dec, " fmt ", (unsigned)pass_color_formats_[0]);
+        }
+      }
+    }
     if (pso_graphics_->debug_id && DebugPsoFilter::get().skip(pso_graphics_->debug_id))
       return DrawCallStatus::Invalid;
     if (pso_graphics_->debug_id && DebugPsoFilter::get().trace(pso_graphics_->debug_id)) {
@@ -1619,6 +1641,7 @@ public:
       compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
       dirty_state_.set(DirtyState::ComputePipelineState);
+      compute_pending_barrier_ = false;
     }
     if (allocator_->encoder_current && LiveConfig::get().value("label_passes", 0) != 0)
       LabelPassWithShader(
@@ -1638,6 +1661,7 @@ public:
       static const bool auto_barrier = env::getEnvVar("DXMT_COMPUTE_AUTO_BARRIER") != "0";
       if (every_dispatch || (auto_barrier && compute_pending_barrier_))
         EncodeComputeMemoryBarrier();
+      compute_pending_barrier_ = auto_barrier && pso_compute_->writes_buffers;
     }
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
@@ -1645,7 +1669,6 @@ public:
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = pso_compute_->pso;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
-      compute_pending_barrier_ = false;
       if (device_->GetRTRegistry().HasAnyAS()) {
         auto &cmd_rt = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_rt.type = WMTComputeCommandSetBuffer;
@@ -1661,7 +1684,6 @@ public:
         auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_argbuf.type = WMTComputeCommandSetBuffer;
-      compute_pending_barrier_ = auto_barrier && pso_compute_->writes_buffers;
         cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
         cmd_argbuf.offset = Offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
@@ -1709,6 +1731,18 @@ public:
 
   void STDMETHODCALLTYPE
   Dispatch(UINT X, UINT Y, UINT Z) {
+    if (g_trace_dispatch.load() == 2 && pso_compute_)
+      WARN("TRACE D cs ", std::hex, pso_compute_->debug_hash, std::dec, " ", X, "x", Y, "x", Z);
+    {
+      static const bool log_small = !env::getEnvVar("DXMT_DLSS_DUMP").empty();
+      if (log_small && pso_compute_ && uint64_t(X) * Y * Z <= 4) {
+        static std::set<uint64_t> seen;
+        static dxmt::mutex seen_lock;
+        std::lock_guard<dxmt::mutex> lock(seen_lock);
+        if (seen.insert(pso_compute_->debug_hash).second)
+          WARN("small dispatch ", X, "x", Y, "x", Z, " cs ", std::hex, pso_compute_->debug_hash);
+      }
+    }
     if (type_ != D3D12_COMMAND_LIST_TYPE_BUNDLE && pso_compute_ && ComputeSkipped(pso_compute_->debug_hash))
       return;
     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) {

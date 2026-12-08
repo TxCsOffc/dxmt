@@ -286,6 +286,14 @@ SynthesizeStandardTileShape(const D3D12_RESOURCE_DESC &desc, const MTL_DXGI_FORM
   return {w * block_w, h * block_h, 1};
 }
 
+std::vector<DebugDrawRecord> g_debug_draws;
+uint32_t g_debug_draw_next = 0;
+std::atomic<int> g_trace_dispatch{0};
+std::vector<Rc<Buffer>> g_small_buffers;
+std::vector<Rc<Texture>> g_output_size_textures;
+std::vector<Rc<Texture>> g_tiny_textures;
+dxmt::mutex g_tiny_textures_lock;
+
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   D3D12_HEAP_PROPERTIES heap_props_;
@@ -338,6 +346,32 @@ public:
     }
 
     texture = new Texture(texture_info, device_->GetMTLDevice());
+    {
+      static const bool track_tiny = !env::getEnvVar("DXMT_DLSS_DUMP").empty();
+      if (track_tiny && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.Width <= 64 && desc_.Height <= 2 &&
+          desc_.MipLevels == 1 && desc_.DepthOrArraySize == 1) {
+        std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+        g_tiny_textures.push_back(texture);
+      }
+      if (track_tiny && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.Width >= 2 && desc_.Width <= 1280 &&
+          uint64_t(desc_.Width) * desc_.Height <= 300000 && desc_.MipLevels == 1 && desc_.DepthOrArraySize == 1 &&
+          (desc_.Format == DXGI_FORMAT_R32G32B32A32_TYPELESS || desc_.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+           desc_.Format == DXGI_FORMAT_R32G32_TYPELESS || desc_.Format == DXGI_FORMAT_R32G32_FLOAT) &&
+          (desc_.Width > 64 || desc_.Height > 2)) {
+        std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+        g_tiny_textures.push_back(texture);
+      }
+      if (track_tiny && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc_.Width <= 64 && desc_.Width >= 8 &&
+          desc_.DepthOrArraySize >= 8) {
+        std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+        g_tiny_textures.push_back(texture);
+      }
+      if (track_tiny && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && ((desc_.Width == 1280 && desc_.Height == 720) || (desc_.Width == 640 && desc_.Height == 360) || (desc_.Width == 320 && desc_.Height == 180) || (desc_.Width == 160 && desc_.Height == 90) || (desc_.Width == 80 && desc_.Height == 45) || (desc_.Width == 40 && (desc_.Height == 23 || desc_.Height == 22))) &&
+          desc_.DepthOrArraySize == 1 && desc_.SampleDesc.Count == 1) {
+        std::lock_guard<dxmt::mutex> lock(g_tiny_textures_lock);
+        g_output_size_textures.push_back(texture);
+      }
+    }
     Flags<TextureAllocationFlag> flags = {};
     if (reserved) {
       MTL_DXGI_FORMAT_DESC fmt_desc{};

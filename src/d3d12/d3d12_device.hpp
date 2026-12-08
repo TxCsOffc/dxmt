@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <atomic>
 #include "d3d12.h"
 #include "d3d12_command_encoder.hpp"
 #include "d3d12_descriptor_heap.hpp"
@@ -72,6 +73,21 @@ public:
   /* returns once every operation submitted so far has been encoded (the queue encodes on a thread of its own) */
   virtual void DrainSubmissions() = 0;
 };
+
+/* debug (DXMT_DLSS_DUMP): the 2D textures up to 4x4 texels, which hold things like an exposure value */
+struct DebugDrawRecord {
+  uint64_t target; /* handle of color attachment 0 */
+  uint32_t pso_id;
+  uint64_t ps_hash, vs_hash;
+  uint32_t width, height;
+};
+extern std::vector<DebugDrawRecord> g_debug_draws; /* DXMT_DLSS_DUMP: the last draws, ring of 4096 */
+extern uint32_t g_debug_draw_next;
+extern std::atomic<int> g_trace_dispatch;
+extern std::vector<Rc<Buffer>> g_small_buffers;
+extern std::vector<Rc<Texture>> g_output_size_textures;
+extern std::vector<Rc<Texture>> g_tiny_textures;
+extern dxmt::mutex g_tiny_textures_lock;
 
 class MTLD3D12Resource : public ID3D12Resource {
 public:
@@ -244,6 +260,7 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso;
   WMTSize threadgroup_size;
   uint64_t debug_hash = 0; /* FNV-1 of the CS bytecode, as vkd3d-proton names its shader dumps */
+  bool writes_buffers = false; /* DXIL compute shader that stores to UAV buffers / textures or does atomics on them */
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
@@ -260,7 +277,6 @@ inline DredEnablement &
 GetDredEnablement() {
   static DredEnablement e;
   return e;
-  bool writes_buffers = false; /* DXIL compute shader that stores to UAV buffers / textures or does atomics on them */
 }
 
 class MTLD3D12Device;
