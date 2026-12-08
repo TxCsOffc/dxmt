@@ -218,6 +218,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   Flags<DirtyState> dirty_state_;
 
+  bool compute_pending_barrier_ = false; /* previous dispatch in this compute encoder wrote buffers */
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
   uint64_t index_buffer_address;
@@ -1631,7 +1632,11 @@ public:
       /* debug: the title relies on the console running dispatches in order (a clear followed by an atomic add
        * without a barrier in between); DXMT_COMPUTE_BARRIERS=1 puts a barrier before every dispatch */
       static const bool every_dispatch = env::getEnvVar("DXMT_COMPUTE_BARRIERS") == "1";
-      if (every_dispatch)
+      /* a dispatch that stored to buffers or did atomics is ordered before the next one: the title (built for a
+       * console that runs dispatches in order) puts no barrier between e.g. a histogram clear, the atomic adds
+       * and the reduction, and Metal would run them concurrently */
+      static const bool auto_barrier = env::getEnvVar("DXMT_COMPUTE_AUTO_BARRIER") != "0";
+      if (every_dispatch || (auto_barrier && compute_pending_barrier_))
         EncodeComputeMemoryBarrier();
     }
 
@@ -1640,6 +1645,7 @@ public:
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = pso_compute_->pso;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
+      compute_pending_barrier_ = false;
       if (device_->GetRTRegistry().HasAnyAS()) {
         auto &cmd_rt = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_rt.type = WMTComputeCommandSetBuffer;
@@ -1655,6 +1661,7 @@ public:
         auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_argbuf.type = WMTComputeCommandSetBuffer;
+      compute_pending_barrier_ = auto_barrier && pso_compute_->writes_buffers;
         cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
         cmd_argbuf.offset = Offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;

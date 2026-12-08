@@ -49,22 +49,25 @@ public:
                            llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
     );
     auto &B = AIR.builder;
+    auto TyI64 = llvm::Type::getInt64Ty(AIR.getContext());
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
-    return {
-        B.CreateLoad(
-            HandleType, B.CreateGEP(
-                            TyBufferDescriptor, B.CreatePointerCast(IntPtr, TyBufferDescriptor->getPointerTo(2)),
-                            {IdxDescriptor, AIR.getInt(0) /* pointer */}
-                        )
-        ),
-        B.CreateLoad(
-            llvm::Type::getInt64Ty(AIR.getContext()),
-            B.CreateGEP(
-                TyBufferDescriptor, B.CreatePointerCast(IntPtr, TyBufferDescriptor->getPointerTo(2)),
-                {IdxDescriptor, AIR.getInt(1) /* metadata */}
-            )
-        )
-    };
+    auto *DescPtr = B.CreatePointerCast(IntPtr, TyBufferDescriptor->getPointerTo(2));
+    auto *Pointer = B.CreateLoad(HandleType, B.CreateGEP(TyBufferDescriptor, DescPtr, {IdxDescriptor, AIR.getInt(0)}));
+    auto *Metadata = B.CreateLoad(TyI64, B.CreateGEP(TyBufferDescriptor, DescPtr, {IdxDescriptor, AIR.getInt(1)}));
+    /* A raw (byte address) access can hit a descriptor that was created as a typed buffer view (the title picks the
+     * view kind per shader). A typed descriptor is {resource_id, count<<32 | first, buffer address, format}: reading
+     * resource_id as a pointer makes raw atomics / stores silently drop. Detect it (element count in the high half
+     * of metadata plus a buffer address in field 2) and rebuild a plain device pointer + byte size for 32-bit elements. */
+    auto *Field2 = B.CreateLoad(TyI64, B.CreateGEP(TyBufferDescriptor, DescPtr, {IdxDescriptor, AIR.getInt(2)}));
+    auto *Count = B.CreateLShr(Metadata, llvm::ConstantInt::get(TyI64, 32));
+    auto *IsTyped = B.CreateAnd(
+        B.CreateICmpNE(Count, llvm::ConstantInt::get(TyI64, 0)), B.CreateICmpNE(Field2, llvm::ConstantInt::get(TyI64, 0))
+    );
+    auto *First = B.CreateAnd(Metadata, llvm::ConstantInt::get(TyI64, 0xffffffffull));
+    auto *TypedAddr = B.CreateAdd(Field2, B.CreateShl(First, llvm::ConstantInt::get(TyI64, 2)));
+    auto *TypedPtr = B.CreateIntToPtr(TypedAddr, HandleType);
+    auto *TypedSize = B.CreateShl(Count, llvm::ConstantInt::get(TyI64, 2));
+    return {B.CreateSelect(IsTyped, TypedPtr, Pointer), B.CreateSelect(IsTyped, TypedSize, Metadata)};
   }
 
   llvm::Value *

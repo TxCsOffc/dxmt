@@ -127,6 +127,8 @@ struct MTL_SHADER_REFLECTION {
   /* D3D12 mesh shader: uints of scratch per group, primitives per group */
   uint32_t MeshGroupStride;
   uint32_t MeshMaxPrimitives;
+  /* DXIL compute shader that stores to UAV buffers / textures or does atomics (ordering-sensitive writes) */
+  uint32_t WritesUAV;
 };
 
 #if defined(__LP64__) || defined(_WIN64)

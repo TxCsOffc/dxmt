@@ -260,6 +260,7 @@ inline DredEnablement &
 GetDredEnablement() {
   static DredEnablement e;
   return e;
+  bool writes_buffers = false; /* DXIL compute shader that stores to UAV buffers / textures or does atomics on them */
 }
 
 class MTLD3D12Device;

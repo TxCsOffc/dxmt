@@ -1759,6 +1759,15 @@ initialize(
       pRefl->ThreadgroupSize[0] = shader->threadgroup_size[0];
       pRefl->ThreadgroupSize[1] = shader->threadgroup_size[1];
       pRefl->ThreadgroupSize[2] = shader->threadgroup_size[2];
+      /* DXC only declares the dx.op functions the shader calls */
+      for (auto &F : shader->dxil->functions()) {
+        auto Name = F.getName();
+        if (Name.startswith("dx.op.atomic") || Name.startswith("dx.op.rawBufferStore") ||
+            Name.startswith("dx.op.bufferStore") || Name.startswith("dx.op.textureStore")) {
+          pRefl->WritesUAV = 1;
+          break;
+        }
+      }
       break;
     case microsoft::D3D10_SB_PIXEL_SHADER:
       pRefl->PixelShader.ValidRenderTargets = shader->pso_valid_output_reg_mask;

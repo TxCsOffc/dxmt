@@ -28,6 +28,7 @@
 #include "util_string.hpp"
 #include <atomic>
 #include <cstdio>
+#include <string_view>
 
 namespace dxmt {
 
@@ -80,6 +81,8 @@ public:
       return hr;
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
+    /* stores / atomics are ordered before the next dispatch (see PreDispatch): the title issues no barrier for them */
+    writes_buffers = ref_cs.WritesUAV != 0;
 
     SM50ShaderBitcode cs_bitcode;
 
